@@ -1,0 +1,6 @@
+[Unit]
+Description=Cerberus Firewall: refresh threat feeds and DNS blocklist
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/cerberus-fw --apply update

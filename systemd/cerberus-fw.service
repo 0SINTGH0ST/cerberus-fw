@@ -1,0 +1,14 @@
+[Unit]
+Description=Cerberus Firewall: restore bans and watch logs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/cerberus-fw --apply init
+ExecStart=/usr/local/bin/cerberus-fw --apply run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

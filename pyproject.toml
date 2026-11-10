@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cerberus-fw"
+version = "0.1.0"
+description = "Three-headed server firewall: IP/MAC bans (ipset), DNS sinkhole (dnsmasq) and CrowdSec-style log auto-bans."
+readme = "README.md"
+license = { text = "AGPL-3.0-or-later" }
+requires-python = ">=3.8"
+authors = [{ name = "OSINTGH0ST" }]
+keywords = ["firewall", "ipset", "iptables", "blocklist", "dns-sinkhole", "fail2ban", "crowdsec", "security"]
+classifiers = [
+  "Environment :: Console",
+  "Operating System :: POSIX :: Linux",
+  "Topic :: System :: Networking :: Firewalls",
+  "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+]
+
+[project.scripts]
+cerberus-fw = "cerberus_fw.cli:main"
+
+[tool.setuptools]
+packages = ["cerberus_fw"]
