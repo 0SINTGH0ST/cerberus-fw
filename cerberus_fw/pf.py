@@ -32,7 +32,7 @@ def ruleset(outbound=True):
               "block drop in quick proto tcp all flags SR/SR",              # SYN+RST
               "block drop in quick proto tcp all flags FR/FR",              # FIN+RST,
               # port-scan rate: 40 new connections in 10s to non-web ports -> source goes into the block table (until the next sync)
-              "pass in proto tcp to any port != { 22 80 443 } flags S/SA keep state (max-src-conn-rate 40/10, overload <cf_block> flush global)"
+              "pass in proto tcp to any port != { 22 80 443 } flags S/SA keep state (max-src-conn-rate 40/10, overload <cf_block> flush global)",
               "block drop in quick from { <cf_block> <cf_feed> <cf_geo> }"]
     if outbound:
         rules += ["pass out quick to <cf_allow>",

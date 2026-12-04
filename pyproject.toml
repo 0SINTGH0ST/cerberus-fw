@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cerberus-fw"
-version = "0.1.0"
+version = "0.2.0"
 description = "Three-headed server firewall: IP/MAC bans (ipset), DNS sinkhole (dnsmasq) and CrowdSec-style log auto-bans."
 readme = "README.md"
 license = { text = "AGPL-3.0-or-later" }

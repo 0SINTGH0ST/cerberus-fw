@@ -36,6 +36,11 @@ Port-scan detector (Linux): more than 40 new connections in 10s to ports other t
     sudo cerberus strict add 22 3306 --apply      whitelists your open SSH sessions first, then drops + bans everyone else on those ports
     sudo cerberus strict list | remove 3306
 Whitelist your other admin IPs BEFORE adding a port (whitelist add IP). LAN ranges and established sessions keep working. Linux bans via jail strict-port; macOS drops only.
+## Open-port watcher: new listening ports
+    sudo cerberus ports                       every listening port: known / NEW / strict (uses lsof)
+    sudo cerberus ports mode strict --apply   NEW TCP ports are locked to your whitelist/LAN automatically (default: alert)
+    sudo cerberus ports accept 8080 | baseline | public add 8443 | mode off
+Fixed in 0.2: the pf port-scan rule and the block rule were glued into one line, so pf rejected the anchor.
 
 ## Permanent bans + your own CrowdSec (Cerberus Hub)
 Automatic bans are permanent (config permanent_bans: false for timed). Whitelist always wins; `blacklist`/`whitelist` commands exist as before.

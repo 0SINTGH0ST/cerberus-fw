@@ -119,6 +119,10 @@ CANARY (a DNS lookup of malware = alarm)
 TRIPWIRE (decoy ports: one connection = banned)
   tripwire add <port> [...]    e.g. 23 2323 3389 5900   (never real service ports)
   strict add <port> [...]     only whitelisted IPs may touch these ports (e.g. 22 3306); anyone else is dropped + banned
+  ports                      every listening port: known / NEW / strict
+  ports mode alert|strict|off   NEW listening ports: alert only, or also lock them to whitelist/LAN automatically
+  ports accept <port> | baseline   mark a port (or everything now) as expected
+  ports public add|remove <port>   ports that only alert, never auto-strict (default 80 443)
   hub set URL KEY | sync | status | forget    join your own CrowdSec hub (--ca FILE for https)
   safelist list | add IP | remove IP | update  addresses that are never banned (DNS, CDN, Stripe, hub)
   sshaudit                   check sshd settings and suggest fixes (never edits sshd)

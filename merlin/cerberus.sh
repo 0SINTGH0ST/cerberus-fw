@@ -1,7 +1,7 @@
 #!/bin/sh
 # Cerberus Firewall - ASUS Merlin edition (ipset + iptables). POSIX sh / busybox ash.
 # Skynet-style IP bans and threat feeds + SSH/web-UI login jail + IoT firewall + Telegram alerts.
-VERSION="1.0-merlin"
+VERSION="1.1-merlin"
 BASE="${CERBERUS_DIR:-/jffs/addons/cerberus}"
 SELF="$BASE/cerberus.sh"
 CONF="$BASE/config"
@@ -23,6 +23,8 @@ DDOS_SYN=200                 # new TCP connections per second per source IP from
 DNS_MAX=300000               # most blocked domains
 PERMANENT=1                  # 1 = every automatic ban is permanent (unban/whitelist to undo)
 DNS_FORCE=0                  # 1 = redirect all LAN DNS lookups to the router (needs: dns force on)
+PORTWATCH="alert"            # new listening ports / port forwards: alert | strict (also lock them to whitelist) | off
+PORTS_PUBLIC="80,443"        # ports the watcher never locks automatically (they only alert)
 [ -r "$CONF" ] && . "$CONF"
 
 say() { printf '%s\n' "$*"; }
@@ -171,6 +173,13 @@ build_rules() {
   iptables -t raw -A CERBERUS_IN -m set --match-set cf_block src -j DROP
   iptables -t raw -A CERBERUS_IN -m set --match-set cf_feed src -j DROP
   iptables -t raw -A CERBERUS_IN -m set --match-set cf_geo src -j DROP
+  # --- strict ports: only whitelisted addresses may open a connection from the Internet (LAN is never affected)
+  chain_reset raw CERBERUS_STRICT
+  iptables -t raw -A CERBERUS_STRICT -m limit --limit 30/min --limit-burst 10 -j LOG --log-prefix "CERBERUS-STRICT "
+  iptables -t raw -A CERBERUS_STRICT -j DROP
+  for sp_chunk in $(port_chunks "$(strict_list)"); do
+    iptables -t raw -A CERBERUS_IN -p tcp --syn -m multiport --dports "$sp_chunk" -j CERBERUS_STRICT
+  done
   # --- port scans, decoy ports and floods from the Internet (LOG lines are turned into bans by the login jail scenarios)
   chain_reset raw CERBERUS_SCAN
   iptables -t raw -A CERBERUS_SCAN -m limit --limit 30/min --limit-burst 10 -j LOG --log-prefix "CERBERUS-SCAN "
@@ -230,7 +239,7 @@ remove_rules() {
   iptables -t nat -D PREROUTING -i 'br+' -j CERBERUS_DNS 2>/dev/null
   iptables -t nat -F CERBERUS_DNS 2>/dev/null; iptables -t nat -X CERBERUS_DNS 2>/dev/null
   iptables -D FORWARD -j CERBERUS_DOT 2>/dev/null; iptables -F CERBERUS_DOT 2>/dev/null; iptables -X CERBERUS_DOT 2>/dev/null
-  for c in CERBERUS_IN CERBERUS_OUT CERBERUS_SCAN CERBERUS_BAIT; do iptables -t raw -F $c 2>/dev/null; iptables -t raw -X $c 2>/dev/null; done
+  for c in CERBERUS_IN CERBERUS_OUT CERBERUS_SCAN CERBERUS_BAIT CERBERUS_STRICT; do iptables -t raw -F $c 2>/dev/null; iptables -t raw -X $c 2>/dev/null; done
   for c in CERBERUS_IOT CERBERUS_IOT_DROP; do iptables -F $c 2>/dev/null; iptables -X $c 2>/dev/null; done
 }
 
@@ -383,6 +392,7 @@ cmd_status() {
   say "Bans          : $((bi_ + br_)) active   Whitelist: $(ipset save cf_allow 2>/dev/null | grep -c '^add')   MAC bans: $(ipset save cf_mac 2>/dev/null | grep -c '^add')"
   say "IoT devices   : cloud $(ipset save cf_iot_cloud 2>/dev/null | grep -c '^add'), local-only $(ipset save cf_iot_local 2>/dev/null | grep -c '^add'), quarantined $(ipset save cf_iot_block 2>/dev/null | grep -c '^add')   dropped: $(iot_drops)   new devices: $NEWDEV_MODE"
   say "Countries     : $(ls "$BASE/geo" 2>/dev/null | sed -n 's/\.txt$//p' | tr a-z A-Z | tr '\n' ' ')  | $(cmd_dns status) | $(cmd_lapi status)"
+  st_l=$(strict_list); say "Ports         : strict ${st_l:-none}   open-port watcher: $PORTWATCH"
   say "Telegram      : $([ -r "$BASE/telegram" ] && echo configured || echo 'not set up')   guard: $([ -f "$BASE/guard.armed" ] && echo ARMED || echo off)"
   say ""
   say "$((fi_ + bi_)) IPs -- $((fr_ + br_)) Ranges Banned || $BLK_IN Inbound -- $BLK_OUT Outbound Connections Blocked!"
@@ -450,10 +460,20 @@ ssh-bf~dropbear.*(Bad password|nonexistent user|Exit before auth|Login attempt)~
 webui-bf~httpd.*(fail|invalid).*(login|auth)~5~300~-
 portscan~CERBERUS-SCAN~1~60~0
 bait-port~CERBERUS-BAIT~1~60~0
+strict-port~CERBERUS-STRICT~1~60~0
 EOF
 }
+SCEN_NEW="strict-port"         # built-in scenarios added after 1.0: given to older installs once (a later 'scenarios remove' sticks)
+scen_ensure() {
+  [ -s "$BASE/scenarios.conf" ] || { scen_default > "$BASE/scenarios.conf"; echo "$SCEN_NEW" | tr ' ' '\n' > "$BASE/scenarios.migrated"; return 0; }
+  for se_name in $SCEN_NEW; do
+    grep -qx "$se_name" "$BASE/scenarios.migrated" 2>/dev/null && continue
+    grep -q "^$se_name~" "$BASE/scenarios.conf" || scen_default | grep "^$se_name~" >> "$BASE/scenarios.conf"
+    echo "$se_name" >> "$BASE/scenarios.migrated"
+  done
+}
 cmd_scenarios() {
-  [ -s "$BASE/scenarios.conf" ] || scen_default > "$BASE/scenarios.conf"
+  scen_ensure
   case "$1" in
     add) [ -n "$2" ] && [ -n "$3" ] || die "usage: scenarios add NAME 'regex' [threshold] [window] [bansecs]"
          echo "$2~$3~${4:-5}~${5:-300}~${6:--}" >> "$BASE/scenarios.conf"; say "added scenario $2" ;;
@@ -463,7 +483,7 @@ cmd_scenarios() {
 }
 cmd_jail() {
   [ -r "$LOG" ] || return 0
-  [ -s "$BASE/scenarios.conf" ] || scen_default > "$BASE/scenarios.conf"
+  scen_ensure
   size=$(wc -c < "$LOG"); off=0; [ -r "$BASE/jail.off" ] && read -r off < "$BASE/jail.off"
   [ "$size" -lt "$off" ] && off=0
   echo "$size" > "$BASE/jail.off"
@@ -759,6 +779,133 @@ cmd_newdevices() {  # every minute: tell me about devices that joined
   done < "$LEASES"
 }
 
+# ---------------------------------------------------------------- strict ports and open-port watcher
+STRICTF="$BASE/strict.txt"
+valid_port() { echo "$1" | grep -Eq '^[0-9]{1,5}$' && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+strict_list() { [ -r "$STRICTF" ] && grep -E '^[0-9]+$' "$STRICTF" | sort -n -u | tr '\n' ',' | sed 's/,$//'; }
+port_chunks() { # "a,b,c,..." -> one comma list per line, at most 15 ports each (iptables multiport limit)
+  echo "$1" | tr ',' '\n' | grep -E '^[0-9]+$' | awk '{ l = (n % 15 == 0) ? $0 : l "," $0; n++; if (n % 15 == 0) print l } END { if (n % 15) print l }'
+}
+set_conf() { sed -i "/^$1=/d" "$CONF" 2>/dev/null; echo "$1=\"$2\"" >> "$CONF"; }
+strict_add() { # port.. (no rebuild)
+  for sa_p in "$@"; do valid_port "$sa_p" || die "port $sa_p: give numbers 1-65535"; done
+  for sa_p in "$@"; do
+    grep -qx "$sa_p" "$STRICTF" 2>/dev/null && continue
+    [ "$(nlines "$STRICTF")" -lt 60 ] || die "at most 60 strict ports"
+    echo "$sa_p" >> "$STRICTF"
+  done
+  return 0
+}
+cmd_strict() {
+  sub="$1"; [ $# -gt 0 ] && shift
+  case "$sub" in
+    add)
+      [ $# -gt 0 ] || die "usage: strict add 22 8443 ...   (Internet connections only from whitelisted IPs)"
+      need_root
+      for sc_p in "$@"; do valid_port "$sc_p" || die "port $sc_p: give numbers 1-65535"; done
+      sc_me=$(echo "$SSH_CLIENT" | awk '{print $1}')        # never lock out the remote session you are using now
+      if valid_target "$sc_me" && ! is_private "$sc_me"; then
+        awk -v ip="$sc_me" '$1==ip{f=1} END{exit !f}' "$BASE/allow.txt" 2>/dev/null || echo "$sc_me" >> "$BASE/allow.txt"; ipset add -exist cf_allow "$sc_me"
+        say "whitelisted your current SSH address $sc_me so you stay connected"
+      fi
+      strict_add "$@"; build_rules
+      say "strict ports: $(strict_list). From the Internet only whitelisted IPs may connect; anyone else is dropped and banned."
+      say "Your LAN is never affected. Whitelist your other remote IPs first:  whitelist add IP" ;;
+    remove)
+      [ $# -gt 0 ] || die "usage: strict remove PORT.."
+      for sr_p in "$@"; do valid_port "$sr_p" || die "port $sr_p: give numbers 1-65535"; done
+      for sr_p in "$@"; do grep -vx "$sr_p" "$STRICTF" > "$STRICTF.tmp" 2>/dev/null; mv "$STRICTF.tmp" "$STRICTF"; done
+      build_rules; say "strict ports: $(strict_list)" ;;
+    list|"") say "strict ports: $(strict_list)"; say "(Internet -> these ports: whitelist only, others dropped + banned. LAN unaffected.)"
+             [ -z "$(strict_list)" ] || say "connections dropped so far: $(iptables -t raw -L CERBERUS_STRICT -nvx 2>/dev/null | awk '$3=="DROP"{t+=$1} END{print t+0}')" ;;
+    *) die "strict list | add PORT.. | remove PORT.." ;;
+  esac
+}
+
+pw_now() { # every listener not bound to loopback (proto/port) + every Internet port forward (fwd/proto/port)
+  # TCP listeners only (UDP sockets come and go all the time); short-lived ones are filtered out by pw_check
+  { netstat -lnt 2>/dev/null | awk '$1 ~ /^tcp/ && $6 == "LISTEN" { a = $4; p = a; sub(/.*:/, "", p); h = a; sub(/:[^:]*$/, "", h)
+        if (h ~ /^127\./ || h == "::1" || h == "::ffff:127.0.0.1") next
+        print "tcp/" p }'
+    iptables -t nat -S 2>/dev/null | grep -E '^-A (VSERVER|VUPNP) ' | awk '{ pr = "tcp"; ps = ""
+        for (i = 1; i <= NF; i++) { if ($i == "-p") pr = $(i + 1); if ($i == "--dport" || $i == "--dports") ps = $(i + 1) }
+        if (ps == "") next; t = ($2 == "VUPNP") ? "upnp/" : "fwd/"; n = split(ps, a, ","); for (j = 1; j <= n; j++) print t pr "/" a[j] }'
+  } | sort -u
+}
+pw_desc() { # key -> human text
+  case "$1" in
+    fwd/*) echo "port forward $(echo "$1" | cut -d/ -f2-) (Internet -> LAN device)" ;;
+    upnp/*) echo "UPnP port forward $(echo "$1" | cut -d/ -f2-) (opened by a LAN device by itself)" ;;
+    *) echo "router listener $1" ;;
+  esac
+}
+pw_check() { # alert on new listeners / forwards; in strict mode lock new TCP ones to the whitelist
+  [ "$PORTWATCH" = off ] && return 0
+  pw_now > "$BASE/ports.now" 2>/dev/null
+  [ -s "$BASE/ports.base" ] || { cp "$BASE/ports.now" "$BASE/ports.base"; rm -f "$BASE/ports.now"; return 0; }   # first run = baseline
+  pw_rebuild=0; : > "$BASE/ports.seen"
+  while read -r pw_k; do
+    grep -qx "$pw_k" "$BASE/ports.base" && continue
+    echo "$pw_k" >> "$BASE/ports.seen"
+    grep -qx "$pw_k" "$BASE/ports.pending" 2>/dev/null || continue   # must still be open one minute later (skips throw-away sockets)
+    echo "$pw_k" >> "$BASE/ports.base"                    # alert once per new port
+    pw_p=${pw_k##*/}; pw_act="alert"
+    case "$pw_k" in tcp/*|fwd/tcp/*)
+      if [ "$PORTWATCH" = strict ] && valid_port "$pw_p" && ! echo ",$PORTS_PUBLIC," | grep -q ",$pw_p,"; then
+        if grep -qx "$pw_p" "$STRICTF" 2>/dev/null; then pw_act="already strict"
+        elif ( strict_add "$pw_p" ) >/dev/null 2>&1; then strict_add "$pw_p"; pw_rebuild=1; pw_act="locked to whitelist"
+        else pw_act="NOT locked (strict list full)"; fi
+      fi ;;
+    esac
+    say "NEW open port: $(pw_desc "$pw_k") -> $pw_act"
+    logger -t cerberus "NEW open port: $pw_k -> $pw_act" 2>/dev/null
+    tg_send "NEW open port: $(pw_desc "$pw_k") -> $pw_act"
+  done < "$BASE/ports.now"
+  mv "$BASE/ports.seen" "$BASE/ports.pending"; rm -f "$BASE/ports.now"
+  # rebuild only when Cerberus's rules are in place: never undo panic or the guard's rollback
+  [ "$pw_rebuild" = 1 ] && iptables -t raw -C PREROUTING -i "$(wan_if)" -j CERBERUS_IN 2>/dev/null && build_rules
+  return 0
+}
+cmd_ports() {
+  sub="$1"; [ $# -gt 0 ] && shift
+  case "$sub" in
+    list|"")
+      say "open-port watcher: $PORTWATCH   public (never auto-locked): ${PORTS_PUBLIC:-none}   strict: $(strict_list)"
+      pw_now | while read -r pl_k; do
+        pl_t="known"; grep -qx "$pl_k" "$BASE/ports.base" 2>/dev/null || pl_t="NEW"
+        grep -qx "${pl_k##*/}" "$STRICTF" 2>/dev/null && case "$pl_k" in tcp/*|fwd/tcp/*|upnp/tcp/*) pl_t="$pl_t, strict" ;; esac
+        printf '  %-18s %s\n' "$pl_k" "$pl_t"
+      done ;;
+    check) pw_check ;;
+    baseline) pw_now > "$BASE/ports.base"; say "baseline: $(nlines "$BASE/ports.base") listeners/forwards accepted as known" ;;
+    accept)
+      [ $# -gt 0 ] || die "usage: ports accept PORT.."
+      for pa_p in "$@"; do
+        valid_port "$pa_p" || die "port $pa_p: give numbers 1-65535"
+        for pa_k in tcp/$pa_p fwd/tcp/$pa_p fwd/udp/$pa_p upnp/tcp/$pa_p upnp/udp/$pa_p; do grep -qx "$pa_k" "$BASE/ports.base" 2>/dev/null || echo "$pa_k" >> "$BASE/ports.base"; done
+      done; say "accepted: $*" ;;
+    mode)
+      case "$1" in
+        alert|strict|off) set_conf PORTWATCH "$1"; PORTWATCH="$1"; say "open-port watcher: $1" ;;
+        "") say "open-port watcher: $PORTWATCH  (alert | strict | off)" ;;
+        *) die "ports mode alert|strict|off" ;;
+      esac
+      [ "$1" != strict ] || say "new TCP listeners and port forwards are now locked to your whitelist automatically (UPnP forwards only alert; LAN unaffected)" ;;
+    public)
+      pp_a="$1"; [ $# -gt 0 ] && shift
+      case "$pp_a" in add|remove) ;; *) die "ports public add|remove PORT.." ;; esac
+      pp_l=$(echo "$PORTS_PUBLIC" | tr ',' '\n')
+      for pp_p in "$@"; do
+        valid_port "$pp_p" || die "port $pp_p: give numbers 1-65535"
+        pp_l=$(echo "$pp_l" | grep -vx "$pp_p"); [ "$pp_a" = add ] && pp_l="$pp_l
+$pp_p"
+      done
+      PORTS_PUBLIC=$(echo "$pp_l" | grep -E '^[0-9]+$' | sort -n -u | tr '\n' ',' | sed 's/,$//')
+      set_conf PORTS_PUBLIC "$PORTS_PUBLIC"; say "public ports (alert only): ${PORTS_PUBLIC:-none}" ;;
+    *) die "ports list | check | baseline | accept PORT.. | mode alert|strict|off | public add|remove PORT.." ;;
+  esac
+}
+
 # ---------------------------------------------------------------- safety: panic and guard
 cmd_panic() { remove_rules; rm -f "$BASE/guard.armed"; say "PANIC: all Cerberus rules removed (sets and lists kept). Bring them back with: cerberus init"; }
 cmd_guard() {
@@ -810,7 +957,7 @@ cmd_uninstall() {
 }
 
 cmd_tick() {
-  cmd_jail; cmd_newdevices; count_update; ( cmd_lapi sync ) >/dev/null 2>&1
+  cmd_jail; cmd_newdevices; pw_check; count_update; ( cmd_lapi sync ) >/dev/null 2>&1
   [ $(( $(date +%M) % 5 )) -eq 0 ] && ( cmd_integrity check ) >/dev/null 2>&1
   return 0
 }
@@ -831,7 +978,8 @@ cmd_menu() {
 [8]  --> Restart rules              [16] --> Country blocks
 [17] --> DNS sinkhole            [18] --> CrowdSec connection
 [19] --> Why is this blocked?    [20] --> Router self-check
-[21] --> Decisions (bans)        [e]  --> Exit
+[21] --> Decisions (bans)        [22] --> Strict ports
+[23] --> Open-port watcher       [e]  --> Exit
 EOF
     printf 'Option: '; read -r c
     case "$c" in
@@ -855,6 +1003,8 @@ EOF
       19) printf 'IP: '; read -r a; cmd_why "$a" ;;
       20) cmd_audit ;;
       21) cmd_decisions list ;;
+      22) printf 'strict list/add/remove: '; read -r a; case "$a" in add|remove) printf 'ports (22 8443): '; read -r b; cmd_strict "$a" $b ;; *) cmd_strict list ;; esac ;;
+      23) printf 'ports list/check/baseline/accept/mode/public: '; read -r a; case "$a" in accept|mode|public) printf 'arguments (8080 | strict | add 8443): '; read -r b; cmd_ports "$a" $b ;; *) cmd_ports "${a:-list}" ;; esac ;;
       e|q|exit) return ;;
     esac
   done
@@ -868,6 +1018,7 @@ cerberus [menu]                 status | update | init | tick | jail
   geo add|remove|list|update cc.. | dns on yes|off|update|block|allow|test|force | lapi set URL KEY|sync|status | scenarios list|add|remove
   hub set URL KEY (= lapi: your own CrowdSec hub: reports your bans, pulls everyone's) | blacklist add|remove|list|import|deport
   safelist [update|list] (never-ban DNS/CDN/Stripe/hub) | integrity [check|accept] (alert if scripts, configs, SSH keys or settings change)
+  strict add|remove|list PORT.. (Internet -> port: whitelist only) | ports [list|check|baseline|accept PORT|mode alert|strict|off|public add|remove PORT]
   why IP | decisions [list|add|delete] | audit | telegram setup|test|on|off|forget | panic | guard [minutes] | confirm | install yes | uninstall yes
 IoT modes:  cloud = Internet only on safe ports, never to bad IPs, no new routed connections into your LAN
             local = no Internet at all   block = quarantined
@@ -879,6 +1030,7 @@ cmd="${1:-menu}"; [ $# -gt 0 ] && shift
 case "$cmd" in
   menu) cmd_menu ;; status|stats) cmd_status ;; init|restart) cmd_init ;; update) cmd_update ;; tick) cmd_tick ;; jail) cmd_jail ;;
   geo) cmd_geo "$@" ;; scenarios) cmd_scenarios "$@" ;; lapi|crowdsec) cmd_lapi "$@" ;; dns) cmd_dns "$@" ;; why) cmd_why "$@" ;; decisions) cmd_decisions "$@" ;; audit) cmd_audit ;;
+  strict) cmd_strict "$@" ;; ports) cmd_ports "$@" ;;
   blacklist) cmd_blacklist "$@" ;; hub) cmd_lapi "$@" ;; safelist) cmd_safelist "$@" ;; integrity) cmd_integrity "$@" ;;
   ban) cmd_ban "$@" ;; unban) cmd_unban "$@" ;; whitelist) cmd_whitelist "$@" ;; mac) cmd_mac "$@" ;;
   iot) cmd_iot "$@" ;; telegram) cmd_telegram "$@" ;; panic) cmd_panic ;; guard) cmd_guard "$@" ;; confirm) cmd_confirm ;;

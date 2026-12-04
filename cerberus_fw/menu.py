@@ -20,6 +20,7 @@ EXTRAS = [
     ("20", "Auto-update"), ("21", "Autostart at boot"), ("22", "Jails"), ("23", "Telegram Alerts"),
     ("24", "Why is this blocked?"), ("25", "Tripwire Ports"), ("26", "Canary (DNS)"),
     ("27", "Fleet Sync"), ("28", "Trusted Users"), ("29", "Status"), ("30", "DDoS Filter"),
+    ("31", "Strict Ports"), ("32", "Open-Port Watcher"),
 ]
 
 
@@ -267,6 +268,13 @@ def run(apply, config, main, input_fn=input, out=print):
                 len(parts) == 2 and call("ddos", "set", *parts)
             else:
                 call("ddos", act)
+        elif choice == "31":
+            act = ask("strict (list/add/remove)", "list")
+            call("strict", act, *(ask("ports, e.g. 22 3306").split() if act != "list" else []))
+        elif choice == "32":
+            act = ask("ports (list/check/baseline/accept/mode/public)", "list")
+            extra = ask("arguments, e.g. 'strict' or '8080' or 'add 8443'").split() if act in ("accept", "mode", "public") else []
+            call("ports", act, *extra)
         else:
             try:
                 call(*shlex.split(choice))  # typed a real command, e.g. "geo list"

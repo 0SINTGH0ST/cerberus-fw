@@ -9,7 +9,7 @@ import shutil
 import sys
 import time
 
-from . import hardening, safelist, hubclient, strict, __version__, ddos as ddosmod, pf as pfmod, counts, fleet, canary, tripwire, replay, selfip, why, jails, notify, autostart, autoupdate, backend, banner, config, dns, feeds, geo, lists, menu, stats
+from . import hardening, safelist, hubclient, strict, __version__, ddos as ddosmod, pf as pfmod, counts, fleet, canary, tripwire, portwatch, replay, selfip, why, jails, notify, autostart, autoupdate, backend, banner, config, dns, feeds, geo, lists, menu, stats
 from .engine import Decisions, run_forever
 from .state import State, read_list
 
@@ -94,6 +94,9 @@ def build_parser():
     st = sub.add_parser("strict", help="ports only whitelisted IPs may touch; anyone else is dropped and banned")
     st.add_argument("action", choices=["add", "remove", "list"])
     st.add_argument("values", nargs="*", help="ports, e.g. 22 3306")
+    po = sub.add_parser("ports", help="open-port watcher: alert or lock down NEW listening ports")
+    po.add_argument("action", nargs="?", default="list", choices=["list", "check", "baseline", "accept", "mode", "public"])
+    po.add_argument("values", nargs="*", help="accept PORT.. | mode alert|strict|off | public add|remove PORT..")
     hb = sub.add_parser("hub", help="connect to YOUR Cerberus Hub (own CrowdSec): report bans, pull everyone's bans")
     hb.add_argument("action", choices=["set", "sync", "status", "forget"])
     hb.add_argument("url", nargs="?")
@@ -299,6 +302,8 @@ def _dispatch(args):
             print(f"vpn_subnet: {cfg.get('vpn_subnet') or '(not set)'}")
     elif c == "strict":
         _strict(cfg, runner, args)
+    elif c == "ports":
+        _ports(cfg, runner, dec, args)
     elif c == "bots":
         _bots(cfg, runner)
     elif c == "why":
@@ -1049,6 +1054,37 @@ def _strict(cfg, runner, args):
         backend.init(runner, extra_allow=read_list(cfg["allow_file"]), outbound=cfg.get("outbound", True))
     print(("done" if runner.apply else "[dry-run] nothing changed") + f": strict {a} {' '.join(vals)}")
     jails.reload_daemon(runner.apply)
+
+
+def _ports(cfg, runner, dec, args):
+    a, vals = args.action, args.values
+    if a == "list":
+        print(portwatch.render(cfg, runner))
+        return
+    if a == "check":
+        hits = portwatch.check(cfg, runner, dec.notifier)
+        print(f"{len(hits)} new listening port(s)" if hits else "no new listening ports")
+    elif a == "baseline":
+        keys = portwatch.baseline(cfg, runner)
+        print(f"baseline: {len(keys)} listening ports accepted as known: {', '.join(keys) or '(none)'}")
+    elif a == "accept":
+        if not vals:
+            raise ValueError("ports accept PORT [PORT..]   (e.g. 8080 or tcp/8080)")
+        print(f"accepted: {', '.join(portwatch.accept(cfg, runner, vals))}")
+    elif a == "mode":
+        if not vals:
+            print(f"ports mode: {portwatch.config(cfg)['mode']}   (alert | strict | off)")
+            return
+        portwatch.set_mode(cfg, runner, vals[0])
+        print(f"ports mode: {vals[0]}" + ("   new TCP ports are locked to whitelisted/LAN addresses automatically"
+                                          if vals[0] == "strict" else ""))
+        jails.reload_daemon(runner.apply)
+    elif a == "public":
+        if len(vals) < 2 or vals[0] not in ("add", "remove"):
+            raise ValueError("ports public add|remove PORT [PORT..]   (public ports only alert, never auto-strict)")
+        print(f"public ports: {', '.join(map(str, portwatch.set_public(cfg, runner, vals[0], vals[1:]))) or '(none)'}")
+    if not runner.apply:
+        print("[dry-run] nothing saved")
 
 
 def _bots(cfg, runner):

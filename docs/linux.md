@@ -236,6 +236,14 @@ Port-scan detector (Linux): more than 40 new connections in 10s to ports other t
     sudo cerberus strict add 22 3306 --apply      whitelists your open SSH sessions first, then drops + bans everyone else on those ports
     sudo cerberus strict list | remove 3306
 Whitelist your other admin IPs BEFORE adding a port (whitelist add IP). LAN ranges and established sessions keep working. Linux bans via jail strict-port; macOS drops only.
+The SSH sessions that are open right now are whitelisted first, including a custom SSH port (e.g. 56777).
+## Open-port watcher: new listening ports
+    sudo cerberus ports                       every listening port: known / NEW / strict (loopback-only ports are ignored)
+    sudo cerberus ports mode strict --apply   NEW TCP ports are locked to your whitelist/LAN automatically (default: alert)
+    sudo cerberus ports accept 8080 | baseline | public add 8443 | mode off
+The daemon checks every 30 s. The first run saves what is listening as the baseline; after that every new listener
+(a bind shell, a miner, a forgotten dev server) sends a Telegram alert. In strict mode it is also put under strict
+ports, so only your whitelist and LAN can reach it. Ports in `public` (default 80 443) and UDP ports only alert.
 
 ## Permanent bans + your own CrowdSec (Cerberus Hub)
 Automatic bans are permanent (config permanent_bans: false for timed). Whitelist always wins; `blacklist`/`whitelist` commands exist as before.

@@ -40,6 +40,20 @@ Status line counts packets dropped by the bad-IP rules (inbound and outbound). F
 - SYN floods from one IP above 200/s are dropped. Failed SSH/web-UI logins -> escalating ban 1h/1d/7d/permanent.
 - Scenarios are a plain file, CrowdSec style:  cerberus scenarios | scenarios add NAME 'regex' 5 300 86400 | scenarios remove NAME
 
+## Strict ports: only your IPs may connect from the Internet
+    cerberus strict add 56777 8443     Internet -> these ports: whitelist only; anyone else is dropped and banned (scenario strict-port)
+    cerberus strict list | remove 8443
+Works for the router's own services AND your port forwards (the rule runs before NAT). Your LAN is never affected.
+The SSH address you are connected from right now is whitelisted first. Whitelist your other remote IPs: whitelist add IP.
+
+## Open-port watcher: new listeners and port forwards
+    cerberus ports                       router listeners + Internet port forwards (incl. UPnP): known / NEW / strict
+    cerberus ports mode strict           NEW TCP listeners / forwards are locked to your whitelist automatically (default: alert)
+    cerberus ports accept 8080 | baseline | public add 8443 | check | mode off
+Checked every minute. The first run saves the baseline; then every new listening port or port forward sends a
+Telegram alert (a new SSH port like 53282 on an ASUS router is a known backdoor sign). Ports in PORTS_PUBLIC
+(default 80,443) and UDP only alert. Menu items 22 and 23.
+
 ## Country blocks (Skynet style)
     cerberus geo add cn ru ir      inbound AND outbound (GEO_OUT=0 in the config file for inbound only)
     cerberus geo list | remove cn | update          (refreshed daily; your whitelist, router and LAN are never blocked)

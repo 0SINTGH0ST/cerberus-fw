@@ -83,6 +83,35 @@ Also: cerberus tripwire preset  adds ~16 common scanner-bait ports (21, 23, 3306
     cerberus strict list | remove 3389
 Your open RDP/SSH sessions are whitelisted automatically when you add. Try  cerberus guard 5  first for an automatic undo. Menu item 25.
 
+## Port guard (new open ports)
+    cerberus ports baseline -Apply     save the ports this PC exposes right now as trusted (do it when everything is normal)
+    cerberus ports on -Apply           alert (console, ports.log, Telegram) when a NEW port opens to the network
+    cerberus ports block -Apply        also add an inbound Block rule (group Cerberus-ports) for that port and program
+    cerberus ports status | list | hits | alert | off
+    cerberus ports allow 8000 [C:\path\app.exe] -Apply   trust a new listener
+    cerberus ports unblock 8000|all -Apply
+Loopback-only listeners and Cerberus's own tripwire ports are ignored; dynamic ports (49152+) are tracked per program. Nothing is killed. panic, disable and uninstall remove the port guard rules too. Menu item 31.
+    cerberus ports strict -Apply       new TCP ports open only to your whitelist, LAN and trusted logons (added to strict ports)
+    cerberus ports public add 8443 -Apply   ports that only alert, never auto-strict (default 80 443)
+
+## DNS blocker (hosts file)
+    cerberus dns on -Apply             download ad/tracker/malware/phishing lists and block them for the whole PC
+    cerberus dns status | update | test example.com | lists
+    cerberus dns block bad.example -Apply | unblock | allow good.example | unallow
+    cerberus dns off -Apply            take the block out again
+Written into the Windows hosts file between two marked lines; your own entries are never changed and the original
+file is backed up once (ProgramData\Cerberus\dns\hosts.original) and the previous version before every change
+(etc\hosts.cerberus-prev). Up to 80,000 domains, 9 per line, rewritten only when the list really changed. Refreshed by the update task about once a day.
+Windows Update, Defender and Microsoft sign-in domains are never blocked. Browsers with "secure DNS" (DNS over
+HTTPS) can skip the hosts file: turn that off or point it at your router. panic, disable and uninstall remove it. Menu 32.
+
+## Flood filter
+    cerberus flood status | hits | on | off | block | alert -Apply
+    cerberus flood set conn 150 | syn 40 | total 500 -Apply
+On by default in alert mode (Telegram + flood.log); `flood block -Apply` bans automatically. Every 10 s the watch task counts inbound TCP connections per remote IP to your listening
+ports: more than `conn` open or `syn` half-open connections = reported (block mode: banned as 'flood'). `total` half-open connections in
+all = Telegram alert (SYN flood). LAN, whitelist, trusted logons and the never-ban list are never banned. Menu 33.
+
 ## Permanent bans, blacklist, your own hub
 Automatic bans (logon brute force, bait, web/scan jails, hub) are permanent. Set "permanentBans": false in config.json for timed bans. A manual ban with a time is respected.
     .\cerberus.ps1 blacklist add 1.2.3.4 | remove 1.2.3.4 | import FILE|URL | deport FILE|URL | list

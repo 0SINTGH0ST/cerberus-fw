@@ -3,8 +3,8 @@
   Blocks threat-feed IPs and brute-force sources with Windows Firewall rules.
 
   Safe by default: every command only PREVIEWS until you add -Apply (or run: cerberus mode live).
-  Never touches DNS, network adapters or your existing firewall rules. Only rules in the groups
-  "Cerberus-feed" and "Cerberus-bans" are ever created or removed.
+  Never touches network adapters or your existing firewall rules: it only creates and removes rules in its
+  own "Cerberus-*" groups. The hosts file is changed only after "dns on" (between marked lines, with a backup).
 
   Run once:  powershell -ExecutionPolicy Bypass -File .\cerberus.ps1 install -Apply   (as Administrator)
   Then just type:  cerberus
@@ -18,7 +18,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Version = '0.1-win'
+$Version = '0.2-win'
 $Dir = Join-Path $env:ProgramData 'Cerberus'
 $StateFile = Join-Path $Dir 'state.json'
 $ConfigFile = Join-Path $Dir 'config.json'
@@ -176,7 +176,7 @@ function Set-FirewallGroup([string]$group, [string[]]$targets, [string]$label) {
 }
 
 function Clear-FirewallGroups {
-    foreach ($g in $GroupFeed, $GroupBans, $GroupGeo, $GroupStrict) {
+    foreach ($g in $GroupFeed, $GroupBans, $GroupGeo, $GroupStrict, $GroupPorts) {
         if ($Live) { Get-NetFirewallRule -Group $g -ErrorAction SilentlyContinue | Remove-NetFirewallRule }
         else { Say "[preview] would remove all rules in group '$g'" 'Yellow' }
     }
@@ -424,8 +424,10 @@ function Watch-Logons {
             }
         }
         $tick++
+        if ($tick % 10 -eq 0) { try { Check-Flood } catch { } }
         if ($tick -lt 30) { continue }
         $tick = 0
+        try { $script:Cfg = Get-Config } catch { }      # pick up settings changed from the command line (strict, dns, flood ...)
         try { Update-TrustedFromLogons } catch { }
         try { Check-BaitHits } catch { }
         try { Check-WebLogs } catch { }
@@ -434,6 +436,7 @@ function Watch-Logons {
         $script:IntegN++
         if ($script:IntegN % 10 -eq 0) { try { Invoke-Integrity @() } catch { } }
         try { Update-StrictIfChanged } catch { }
+        try { Check-NewPorts } catch { }
         $script:DashN++
         if ((Test-Path $DashFile) -and ($script:DashN % 10 -eq 0)) { try { Write-Dashboard } catch { } }
         $s = Get-State
@@ -920,6 +923,7 @@ function Invoke-Panic {
     }
     foreach ($t in 'Cerberus Guard', 'Cerberus Lockdown Release', 'Cerberus Re-enable') { Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue }
     $Cfg['panic'] = $true; Save-Config $Cfg
+    try { Remove-HostsBlock } catch { Say "hosts file: $($_.Exception.Message)" 'Red' }
     Say 'PANIC: all Cerberus firewall rules removed, tasks paused. Your lists and bans are kept. Bring it back with: cerberus enable' 'Yellow'
 }
 
@@ -1264,6 +1268,485 @@ function Invoke-Strict([string[]]$a) {
     }
 }
 
+# ---------------------------------------------------------------- port guard: alert / block NEW listening ports
+# Records the ports this PC normally exposes (the baseline). When a program starts listening on a port that is
+# not in the baseline or the allow list, Cerberus alerts (console + Telegram) and, with blocking on, adds an
+# inbound Block rule in the 'Cerberus-ports' group. Block rules beat allow rules, so this also stops a program
+# that added its own allow rule. Nothing is ever killed. Loopback-only listeners (127.0.0.1 / ::1) are ignored.
+# Dynamic ports (49152+) are tracked per program, because Windows hands those out at random.
+$GroupPorts = 'Cerberus-ports'
+$PortsLog = Join-Path $Dir 'ports.log'
+$script:PortsAlerted = @{}
+
+function Get-PortGuard {
+    $p = @{ on = $false; block = $false; strict = $false; baseline = @(); allow = @(); public = @(80, 443) }
+    if ($Cfg.ContainsKey('portGuard') -and $Cfg.portGuard) {
+        foreach ($k in 'on', 'block', 'strict') { if ($null -ne $Cfg.portGuard.$k) { $p[$k] = [bool]$Cfg.portGuard.$k } }
+        if ($null -ne $Cfg.portGuard.public) { $p.public = @($Cfg.portGuard.public | ForEach-Object { [int]$_ }) }
+        foreach ($k in 'baseline', 'allow') { if ($Cfg.portGuard.$k) { $p[$k] = @($Cfg.portGuard.$k | ForEach-Object { [string]$_ }) } }
+    }
+    $p
+}
+function Save-PortGuard($p) { $Cfg['portGuard'] = $p; Save-Config $Cfg }
+
+function Get-PortKey([string]$proto, [string]$path, [int]$port) {
+    '{0}|{1}|{2}' -f $proto, $path.ToLowerInvariant(), $(if ($port -ge 49152) { 'dyn' } else { "$port" })
+}
+
+function Get-ExposedListeners {
+    $procs = @{}
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object { $procs[[int]$_.ProcessId] = $_ }
+    $raw = @()
+    $raw += Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Proto = 'TCP'; Addr = $_.LocalAddress; Port = [int]$_.LocalPort; ProcId = [int]$_.OwningProcess } }
+    $raw += Get-NetUDPEndpoint -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Proto = 'UDP'; Addr = $_.LocalAddress; Port = [int]$_.LocalPort; ProcId = [int]$_.OwningProcess } }
+    $trip = @((Get-Tripwire).ports)
+    foreach ($l in $raw) {
+        if ($l.Addr -match '^127\.' -or $l.Addr -eq '::1') { continue }
+        if ($l.Proto -eq 'TCP' -and $trip -contains $l.Port) { continue }   # Cerberus's own tripwire listeners
+        $p = $procs[$l.ProcId]
+        $path = if ($p -and $p.ExecutablePath) { $p.ExecutablePath } elseif ($l.ProcId -eq 4) { 'System' } else { 'unknown' }
+        [pscustomobject]@{ Proto = $l.Proto; Addr = $l.Addr; Port = $l.Port; ProcId = $l.ProcId; Name = $(if ($p) { $p.Name } else { '?' }); Path = $path; Key = (Get-PortKey $l.Proto $path $l.Port) }
+    }
+}
+
+function Get-UnexpectedListeners($pg) {
+    $known = @{}
+    foreach ($k in @($pg.baseline) + @($pg.allow)) { $known[$k] = $true }
+    @(Get-ExposedListeners | Where-Object { -not $known.ContainsKey($_.Key) } | Sort-Object Key -Unique)
+}
+
+function Block-Listener($l) {
+    $portTxt = if ($l.Port -ge 49152) { 'dyn' } else { $l.Port }
+    $name = "$GroupPorts $($l.Proto) $portTxt $($l.Name)"
+    if (Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue) { return $false }
+    $r = @{ DisplayName = $name; Group = $GroupPorts; Direction = 'Inbound'; Action = 'Block'; Profile = 'Any'; Enabled = 'True'
+             Description = "Cerberus port guard $(Get-Date -Format s): $($l.Path)" }
+    if ($l.Port -lt 49152) { $r.Protocol = $l.Proto; $r.LocalPort = $l.Port }
+    if ($l.Path -notin 'System', 'unknown') { $r.Program = $l.Path }
+    if (-not $r.ContainsKey('LocalPort') -and -not $r.ContainsKey('Program')) { return $false }
+    New-NetFirewallRule @r | Out-Null
+    $true
+}
+
+function Lock-StrictPort([int]$port) {
+    # put one TCP port under the strict rule: only whitelist / LAN / trusted logons may connect
+    $script:Cfg = Get-Config                      # the watch task's copy may be old: never save stale settings over newer ones
+    $ports = @(Get-StrictPorts)
+    if ($ports -contains $port) { return 'already strict' }
+    $script:Cfg['strictPorts'] = @($ports + $port | Sort-Object -Unique)
+    Save-Config $script:Cfg
+    Update-Strict
+    'locked to whitelist/LAN (strict port)'
+}
+
+function Get-PortGuardMode($pg) { if ($pg.block) { 'ALERT + BLOCK' } elseif ($pg.strict) { 'ALERT + STRICT (new ports: whitelist/LAN only)' } else { 'alert only' } }
+
+function Check-NewPorts {
+    $pg = Get-PortGuard
+    if (-not $pg.on -or -not @($pg.baseline).Count) { return }
+    foreach ($l in (Get-UnexpectedListeners $pg)) {
+        if ($script:PortsAlerted.ContainsKey($l.Key)) { continue }
+        $script:PortsAlerted[$l.Key] = Get-Date
+        $msg = "NEW open port: $($l.Proto) $($l.Addr):$($l.Port)  $($l.Name) (PID $($l.ProcId))  $($l.Path)"
+        $blocked = $false
+        if ($pg.block -and $Live) { try { $blocked = Block-Listener $l } catch { $msg += "  (block failed: $($_.Exception.Message))" } }
+        elseif ($pg.strict -and $Live -and $l.Proto -eq 'TCP' -and $l.Port -lt 49152 -and @($pg.public) -notcontains $l.Port) {
+            try { $msg += "  -> $(Lock-StrictPort $l.Port)" } catch { $msg += "  (strict failed: $($_.Exception.Message))" }
+        }
+        if ($blocked) { $msg += '  -> inbound BLOCKED' }
+        Add-Content -Path $PortsLog -Value ("{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg)
+        Say $msg 'Yellow'
+        [void](Send-Telegram "[Cerberus] $msg on $env:COMPUTERNAME")
+    }
+}
+
+function Invoke-Ports([string[]]$a) {
+    $sub = if ($a) { $a[0] } else { 'status' }
+    $pg = Get-PortGuard
+    switch ($sub) {
+        'status' {
+            Say "port guard: $(if ($pg.on) { 'ON' } else { 'OFF' }), mode: $(Get-PortGuardMode $pg), baseline: $(@($pg.baseline).Count) listeners, allowed: $(@($pg.allow).Count), public (never auto-strict): $(@($pg.public) -join ', ')"
+            if (-not @($pg.baseline).Count) { Say 'no baseline yet: run  ports baseline -Apply  while your PC is in its normal state' 'Yellow'; return }
+            $new = @(Get-UnexpectedListeners $pg)
+            if ($new.Count) { Say 'unexpected listeners right now:' 'Yellow'; $new | Format-Table Proto, Addr, Port, Name, Path -AutoSize | Out-String | Write-Host }
+            else { Say 'no unexpected listeners' }
+            $rules = @(Get-NetFirewallRule -Group $GroupPorts -ErrorAction SilentlyContinue)
+            if ($rules.Count) { Say "blocked by port guard: $($rules.Count) rule(s)"; $rules | ForEach-Object { '  ' + $_.DisplayName } }
+        }
+        'list' { Get-ExposedListeners | Sort-Object Port | Format-Table Proto, Addr, Port, Name, Path -AutoSize }
+        'baseline' {
+            $cur = @(Get-ExposedListeners)
+            $cur | Sort-Object Port | Format-Table Proto, Addr, Port, Name, Path -AutoSize | Out-String | Write-Host
+            if (-not (Require-Live)) { Say "[preview] would save these $($cur.Count) listeners as your trusted baseline. Add -Apply." 'Yellow'; return }
+            $pg.baseline = @($cur | ForEach-Object { $_.Key } | Sort-Object -Unique)
+            Save-PortGuard $pg
+            Say "baseline saved: $(@($pg.baseline).Count) listeners. Turn alerts on with: ports on -Apply"
+        }
+        'on' {
+            if (-not @($pg.baseline).Count) { Fail 'take a baseline first: ports baseline -Apply' }
+            if (Require-Live) { $pg.on = $true; Save-PortGuard $pg; Restart-WatchTask }
+            Say 'port guard: ON (alert only until you run: ports block -Apply)'
+        }
+        'off' { if (Require-Live) { $pg.on = $false; Save-PortGuard $pg; Restart-WatchTask }; Say 'port guard: OFF (existing block rules kept; ports unblock all -Apply removes them)' }
+        'block' { if (Require-Live) { $pg.block = $true; $pg.strict = $false; Save-PortGuard $pg; Restart-WatchTask }; Say 'port guard mode: ALERT + BLOCK (new ports blocked for everyone)' }
+        'strict' { if (Require-Live) { $pg.block = $false; $pg.strict = $true; Save-PortGuard $pg; Restart-WatchTask }; Say 'port guard mode: ALERT + STRICT (new TCP ports open only to your whitelist, LAN and trusted logons)' }
+        'alert' { if (Require-Live) { $pg.block = $false; $pg.strict = $false; Save-PortGuard $pg; Restart-WatchTask }; Say 'port guard mode: alert only' }
+        'public' {
+            if ($a.Count -lt 3 -or $a[1] -notin 'add', 'remove') { Fail 'usage: ports public add|remove PORT [PORT...]   (public ports only alert, they are never auto-strict)' }
+            $nums = foreach ($v in @($a | Select-Object -Skip 2)) { $n = 0; if (-not [int]::TryParse($v, [ref]$n) -or $n -lt 1 -or $n -gt 65535) { Fail "port '$v' is not valid" }; $n }
+            $pg.public = if ($a[1] -eq 'add') { @(@($pg.public) + $nums | Sort-Object -Unique) } else { @($pg.public | Where-Object { $_ -notin $nums }) }
+            if (Require-Live) { Save-PortGuard $pg; Restart-WatchTask }
+            Say "public ports: $(if (@($pg.public).Count) { @($pg.public) -join ', ' } else { 'none' })"
+        }
+        'allow' {
+            if ($a.Count -lt 2) { Fail 'usage: ports allow PORT [PROGRAM-PATH|System] [TCP|UDP]   (see: ports status)' }
+            $port = 0; if (-not [int]::TryParse($a[1], [ref]$port) -or $port -lt 1 -or $port -gt 65535) { Fail "port '$($a[1])' is not valid" }
+            $proto = if ($a.Count -ge 4) { $a[3].ToUpper() } else { 'TCP' }
+            $prog = if ($a.Count -ge 3) { $a[2] } else {
+                $m = @(Get-ExposedListeners | Where-Object { $_.Port -eq $port -and $_.Proto -eq $proto })
+                if (-not $m.Count) { Fail "nothing is listening on $proto $port right now: give the program path too" }
+                $m[0].Path
+            }
+            $key = Get-PortKey $proto $prog $port
+            if (Require-Live) {
+                $pg.allow = @(@($pg.allow) + $key | Sort-Object -Unique); Save-PortGuard $pg
+                Get-NetFirewallRule -Group $GroupPorts -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match " $port " } | Remove-NetFirewallRule
+            }
+            Say "allowed: $proto $port $prog"
+        }
+        'unblock' {
+            $rules = @(Get-NetFirewallRule -Group $GroupPorts -ErrorAction SilentlyContinue)
+            if ($a.Count -ge 2 -and $a[1] -ne 'all') { $rules = @($rules | Where-Object { $_.DisplayName -match " $($a[1]) " }) }
+            if (-not (Require-Live)) { Say "[preview] would remove $($rules.Count) port guard rule(s). Add -Apply." 'Yellow'; return }
+            $rules | Remove-NetFirewallRule
+            Say "removed $($rules.Count) port guard rule(s)"
+        }
+        'hits' { if (Test-Path $PortsLog) { Get-Content $PortsLog -Tail 20 } else { Say '(no new ports seen yet)' } }
+        default { Fail 'ports status | list | baseline | on | off | alert | strict | block | public add|remove PORT | allow PORT [PROGRAM] [TCP|UDP] | unblock PORT|all | hits' }
+    }
+}
+
+# ---------------------------------------------------------------- DNS blocker (hosts file)
+# Blocks ad, tracker, malware and phishing domains for the whole PC by writing them into the Windows hosts file,
+# between two marker lines. Everything outside the markers is yours and is never changed. The original hosts file
+# is backed up once (dns\hosts.original). 'dns off', panic, disable and uninstall take the block out again.
+$HostsFile = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+$DnsDir = Join-Path $Dir 'dns'
+$DnsCache = Join-Path $DnsDir 'blocklist.txt'
+$DnsAllowFile = Join-Path $DnsDir 'allow.txt'
+$DnsBlockFile = Join-Path $DnsDir 'block.txt'
+$HostsBegin = '# >>> Cerberus DNS blocker: managed by "cerberus dns", do not edit between these lines >>>'
+$HostsEnd = '# <<< Cerberus DNS blocker <<<'
+$DefaultDnsLists = @(
+    'https://urlhaus.abuse.ch/downloads/hostfile/',
+    'https://raw.githubusercontent.com/blocklistproject/Lists/master/ransomware.txt',
+    'https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts',
+    'https://raw.githubusercontent.com/blocklistproject/Lists/master/phishing.txt'
+)
+# Never blocked (with all their subdomains): Windows Update, Defender and sign-in need them, Defender flags hosts
+# files that block them, and the feed sources must stay reachable for updates.
+$DnsNeverBlock = 'microsoft.com', 'windowsupdate.com', 'windows.com', 'windows.net', 'live.com', 'microsoftonline.com',
+                 'office.com', 'office.net', 'msftconnecttest.com', 'msftncsi.com', 'msauth.net', 'digicert.com',
+                 'github.com', 'githubusercontent.com', 'abuse.ch', 'spamhaus.org', 'ipverse.net', 'cloudflare.com'
+
+function Get-DnsCfg {
+    $d = @{ on = $false; max = 80000; lists = $DefaultDnsLists }
+    if ($Cfg.ContainsKey('dns') -and $Cfg.dns) {
+        if ($null -ne $Cfg.dns.on) { $d.on = [bool]$Cfg.dns.on }
+        if ($Cfg.dns.max) { $d.max = [int]$Cfg.dns.max }
+        if ($Cfg.dns.lists) { $d.lists = @($Cfg.dns.lists | ForEach-Object { [string]$_ }) }
+    }
+    $d
+}
+function Save-DnsCfg($d) { $Cfg['dns'] = $d; Save-Config $Cfg }
+
+function Read-DomainFile([string]$file) {
+    if (-not (Test-Path $file)) { return , @() }
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($l in [IO.File]::ReadAllLines($file)) { $t = $l.Trim().ToLowerInvariant(); if ($t -and -not $t.StartsWith('#')) { $out.Add($t) } }
+    , $out.ToArray()
+}
+
+function Test-ValidDomain([string]$d) { $d -match '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' -and $d -notmatch '^[\d.]+$' }
+
+function Test-UnderSet([string]$d, $set) {
+    # true when $d or any parent domain of it is in $set (ads.example.com is under example.com)
+    $x = $d
+    while ($true) {
+        if ($set.Contains($x)) { return $true }
+        $i = $x.IndexOf('.')
+        if ($i -lt 0) { return $false }
+        $x = $x.Substring($i + 1)
+    }
+}
+
+function Get-DnsNeverSet {
+    $set = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($n in @($DnsNeverBlock) + @(Read-DomainFile $DnsAllowFile)) { [void]$set.Add($n) }
+    , $set
+}
+
+function Test-HostsBlock { (Test-Path $HostsFile) -and [bool](Select-String -Path $HostsFile -SimpleMatch $HostsBegin -Quiet) }
+
+function Get-HostsOwnLines {
+    # the hosts file without the Cerberus block: your own entries
+    if (-not (Test-Path $HostsFile)) { return , @() }
+    $keep = New-Object System.Collections.Generic.List[string]
+    $inside = $false
+    foreach ($ln in [IO.File]::ReadAllLines($HostsFile)) {
+        $t = $ln.Trim()
+        if ($t -eq $HostsBegin) { $inside = $true; continue }
+        if ($t -eq $HostsEnd) { $inside = $false; continue }
+        # inside the block only Cerberus lines are dropped: if the end marker went missing, your own lines after it survive
+        if ($inside -and ($t -match '^0\.0\.0\.0(\s+\S+)+$' -or $t -eq '')) { continue }
+        $inside = $false
+        $keep.Add($ln)
+    }
+    , $keep.ToArray()
+}
+
+function Write-HostsBlock([string[]]$domains) {
+    if (-not $Live) { Say "[preview] would write $(@($domains).Count) blocked domains into $HostsFile" 'Yellow'; return }
+    New-Item -ItemType Directory -Force -Path $DnsDir | Out-Null
+    $backup = Join-Path $DnsDir 'hosts.original'
+    if ((Test-Path $HostsFile) -and -not (Test-Path $backup)) { Copy-Item -Path $HostsFile -Destination $backup }
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($ln in (Get-HostsOwnLines)) { $lines.Add($ln) }
+    while ($lines.Count -and -not $lines[$lines.Count - 1].Trim()) { $lines.RemoveAt($lines.Count - 1) }
+    if (@($domains).Count) {
+        $lines.Add('')
+        $lines.Add($HostsBegin)
+        for ($i = 0; $i -lt $domains.Count; $i += 9) {          # 9 names per line: a much smaller file for the DNS Client service
+            $lines.Add('0.0.0.0 ' + ($domains[$i..([math]::Min($i + 8, $domains.Count - 1))] -join ' '))
+        }
+        $lines.Add($HostsEnd)
+    }
+    $text = ($lines -join "`r`n") + "`r`n"
+    if ((Test-Path $HostsFile) -and ([IO.File]::ReadAllText($HostsFile) -eq $text)) { return }   # unchanged: no write, no cache flush
+    # crash-safe: write a temp file next to hosts, then swap it in (the previous hosts is kept as hosts.cerberus-prev)
+    $etc = Split-Path $HostsFile
+    $tmp = Join-Path $etc 'hosts.cerberus-new'
+    $prev = Join-Path $etc 'hosts.cerberus-prev'
+    [IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($false)))
+    for ($i = 1; $i -le 5; $i++) {
+        try {
+            if (Test-Path $HostsFile) { [IO.File]::Replace($tmp, $HostsFile, $prev) } else { [IO.File]::Move($tmp, $HostsFile) }
+            break
+        } catch {
+            if ($i -eq 5) { Remove-Item $tmp -ErrorAction SilentlyContinue; throw "cannot write the hosts file (antivirus lock?): $($_.Exception.Message)" }
+            Start-Sleep -Milliseconds 700
+        }
+    }
+    & ipconfig.exe /flushdns | Out-Null
+}
+
+function Remove-HostsBlock { if ($Live -and (Test-HostsBlock)) { Write-HostsBlock @(); Say 'DNS blocker: taken out of the hosts file' } }
+
+function Build-DnsList($d) {
+    # download the lists, keep valid unique domains, drop the never-block ones; returns the domains (no write)
+    $never = Get-DnsNeverSet
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $out = New-Object 'System.Collections.Generic.List[string]'
+    $rx = [regex]'^(?:(?:0\.0\.0\.0|127\.0\.0\.1)\s+)?([a-z0-9][a-z0-9._-]*\.[a-z0-9-]+)\s*(?:#.*)?$'
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+    $ProgressPreference = 'SilentlyContinue'            # the progress bar makes big downloads very slow in PowerShell 5.1
+    foreach ($u in @($d.lists)) {
+        try {
+            $text = (Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 120 -UserAgent 'cerberus-win').Content
+            if ($text -is [byte[]]) { $text = [Text.Encoding]::UTF8.GetString($text) }
+        } catch { Say "dns: could not fetch $u" 'Yellow'; continue }
+        $n = 0
+        foreach ($line in $text.Split("`n")) {
+            $m = $rx.Match($line.Trim().ToLowerInvariant())
+            if (-not $m.Success) { continue }
+            $dom = $m.Groups[1].Value.TrimEnd('.')
+            if ($dom -match '^[\d.]+$' -or $dom -match '^(localhost|local)(\.|$)' -or $seen.Contains($dom)) { continue }
+            if (Test-UnderSet $dom $never) { continue }
+            [void]$seen.Add($dom); $out.Add($dom); $n++
+        }
+        Say "dns list: $n domains from $u"
+    }
+    , $out.ToArray()
+}
+
+function Apply-DnsBlocker {
+    # (re)write the hosts block from the cached download + your own blocks, minus your allow list
+    $d = Get-DnsCfg
+    $never = Get-DnsNeverSet
+    $doms = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($x in @(Read-DomainFile $DnsBlockFile)) { if ($seen.Add($x)) { $doms.Add($x) } }    # your own blocks always win
+    foreach ($x in @(Read-DomainFile $DnsCache)) {
+        if ($doms.Count -ge $d.max) { break }
+        if (-not $seen.Add($x) -or (Test-UnderSet $x $never)) { continue }
+        $doms.Add($x)
+    }
+    Write-HostsBlock $doms.ToArray()
+    $doms.Count
+}
+
+function Update-DnsBlocker([switch]$Force) {
+    $d = Get-DnsCfg
+    if (-not $d.on) { return }
+    if (($Cfg.ContainsKey('panic') -and $Cfg.panic) -or ($Cfg.ContainsKey('disabled') -and $Cfg.disabled)) { Say 'DNS blocker: paused (Cerberus is disabled / in panic mode)' 'Yellow'; return }
+    $age = if (Test-Path $DnsCache) { ((Get-Date) - (Get-Item $DnsCache).LastWriteTime).TotalHours } else { 999 }
+    if ($Force -or $age -gt 20) {
+        $list = @(Build-DnsList $d)
+        if ($list.Count -lt 1000) { Say "dns: the lists returned only $($list.Count) domains (no Internet?): keeping the old list" 'Yellow' }
+        elseif ($Live) { New-Item -ItemType Directory -Force -Path $DnsDir | Out-Null; [IO.File]::WriteAllLines($DnsCache, [string[]]$list, (New-Object System.Text.ASCIIEncoding)) }
+    }
+    if ((Test-Path $DnsCache) -or (Test-Path $DnsBlockFile)) { $n = Apply-DnsBlocker; Say "DNS blocker: $n domains blocked" }
+}
+
+function Test-DnsBlocked([string]$name) {
+    try { $ips = @([System.Net.Dns]::GetHostAddresses($name) | ForEach-Object { $_.ToString() }) } catch { return $false }
+    ($ips.Count -gt 0) -and -not @($ips | Where-Object { $_ -notin '0.0.0.0', '::' }).Count
+}
+
+function Invoke-Dns([string[]]$a) {
+    $sub = if ($a) { $a[0] } else { 'status' }
+    $val = if ($a.Count -gt 1) { $a[1].Trim().ToLowerInvariant() } else { '' }
+    $d = Get-DnsCfg
+    switch ($sub) {
+        'status' {
+            $n = @(Read-DomainFile $DnsCache).Count
+            Say "DNS blocker: $(if ($d.on) { 'ON' } else { 'OFF' })   in hosts file: $(if (Test-HostsBlock) { 'yes' } else { 'no' })   downloaded: $n domains (max used: $($d.max))"
+            Say "your blocks: $(@(Read-DomainFile $DnsBlockFile).Count)   your allows: $(@(Read-DomainFile $DnsAllowFile).Count)   lists: $(@($d.lists).Count)"
+            if (-not $d.on) { Say 'turn it on with: dns on -Apply   (ads, trackers, malware and phishing domains are blocked for the whole PC)' 'Yellow' }
+        }
+        'on' {
+            if (-not (Require-Live)) { Say "[preview] dns on would download $(@($d.lists).Count) block lists and add them to $HostsFile (your own entries stay; a backup is kept). Add -Apply." 'Yellow'; return }
+            $d.on = $true; Save-DnsCfg $d
+            Update-DnsBlocker
+            if (Test-DnsBlocked 'doubleclick.net') { Say 'verified: doubleclick.net now answers 0.0.0.0' } else { Say 'note: doubleclick.net still resolves (it may be cached by your browser; restart it)' 'Yellow' }
+            Say 'tip: browsers with "secure DNS" (DNS over HTTPS) may skip the hosts file. Turn that off, or set it to your router.' 'Yellow'
+        }
+        'off' {
+            if (-not (Require-Live)) { Say '[preview] dns off would take the Cerberus block out of the hosts file. Add -Apply.' 'Yellow'; return }
+            $d.on = $false; Save-DnsCfg $d
+            Remove-HostsBlock
+            Say 'DNS blocker: OFF'
+        }
+        'update' { if (-not $d.on) { Fail 'the DNS blocker is off: dns on -Apply' }; Update-DnsBlocker -Force }
+        { $_ -in 'block', 'unblock', 'allow', 'unallow' } {
+            if (-not (Test-ValidDomain $val)) { Fail "usage: dns $sub DOMAIN   (e.g. dns $sub example.com)" }
+            $file = if ($sub -in 'block', 'unblock') { $DnsBlockFile } else { $DnsAllowFile }
+            $cur = @(Read-DomainFile $file)
+            $new = if ($sub -in 'block', 'allow') { @($cur + $val | Sort-Object -Unique) } else { @($cur | Where-Object { $_ -ne $val }) }
+            if (-not (Require-Live)) { Say "[preview] would $sub $val. Add -Apply." 'Yellow'; return }
+            New-Item -ItemType Directory -Force -Path $DnsDir | Out-Null
+            Set-Content -Path $file -Value $new -Encoding ASCII
+            if ($d.on) { $n = Apply-DnsBlocker; Say "DNS blocker: $n domains blocked" }
+            Say "$sub $val$(if ($sub -eq 'block') { '   (the hosts file blocks exact names: add www.' + $val + ' too if you need it)' } elseif ($sub -eq 'allow') { '   (and all its subdomains)' } else { '' })"
+        }
+        'test' {
+            $q = if ($val) { $val } else { 'doubleclick.net' }
+            Say "$q : $(if (Test-DnsBlocked $q) { 'BLOCKED (0.0.0.0)' } else { 'resolves normally' })"
+        }
+        'lists' { @($d.lists) }
+        default { Fail 'dns status | on | off | update | block DOMAIN | unblock DOMAIN | allow DOMAIN | unallow DOMAIN | test [DOMAIN] | lists' }
+    }
+}
+
+# ---------------------------------------------------------------- flood filter (per-IP connection / SYN floods)
+# Windows Firewall cannot rate-limit, so every 10 s Cerberus counts the inbound TCP connections to your listening
+# ports per remote IP. An IP with too many open or half-open (SYN) connections is banned (or, in alert mode, reported).
+# LAN / private addresses, your whitelist, trusted logons and the never-ban list are never banned.
+$FloodLog = Join-Path $Dir 'flood.log'
+$script:FloodAlertAt = [datetime]::MinValue
+$script:FloodSeen = @{}
+
+function Get-Flood {
+    $f = @{ on = $true; block = $false; conn = 150; syn = 40; total = 500 }    # alert by default: switch to bans with  flood block -Apply
+    if ($Cfg.ContainsKey('flood') -and $Cfg.flood) {
+        foreach ($k in 'on', 'block') { if ($null -ne $Cfg.flood.$k) { $f[$k] = [bool]$Cfg.flood.$k } }
+        foreach ($k in 'conn', 'syn', 'total') { if ($Cfg.flood.$k) { $f[$k] = [int]$Cfg.flood.$k } }
+    }
+    $f
+}
+function Save-Flood($f) { $Cfg['flood'] = $f; Save-Config $Cfg }
+
+function Get-InboundCounts {
+    $listen = @{}                                         # "address|port" of every listener (0.0.0.0 / :: = any address)
+    Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+        Where-Object { $_.LocalAddress -notmatch '^127\.' -and $_.LocalAddress -ne '::1' } |
+        ForEach-Object { $listen["$($_.LocalAddress)|$($_.LocalPort)"] = $true }
+    $by = @{}
+    $half = 0
+    foreach ($c in @(Get-NetTCPConnection -State Established, SynReceived -ErrorAction SilentlyContinue)) {
+        $lp = $c.LocalPort
+        if (-not ($listen.ContainsKey("$($c.LocalAddress)|$lp") -or $listen.ContainsKey("0.0.0.0|$lp") -or $listen.ContainsKey("::|$lp"))) { continue }   # outbound: not a flood against us
+        $ip = [string]$c.RemoteAddress
+        if ($ip -like '::ffff:*') { $ip = $ip.Substring(7) }
+        if ($ip -notmatch '^(\d{1,3}\.){3}\d{1,3}$') { continue }
+        if (-not $by.ContainsKey($ip)) { $by[$ip] = @{ est = 0; syn = 0 } }
+        if ([string]$c.State -eq 'SynReceived') { $by[$ip].syn++; $half++ } else { $by[$ip].est++ }
+    }
+    @{ by = $by; half = $half }
+}
+
+function Check-Flood {
+    $f = Get-Flood
+    if (-not $f.on) { return }
+    $r = Get-InboundCounts
+    $now = Get-Date
+    if ($r.half -ge $f.total -and ($now - $script:FloodAlertAt).TotalMinutes -ge 10) {
+        $script:FloodAlertAt = $now
+        $msg = "SYN flood: $($r.half) half-open inbound connections right now"
+        try { Add-Content -Path $FloodLog -Value "$($now.ToString('s'))  $msg" } catch { }
+        Say $msg 'Red'
+        [void](Send-Telegram "[Cerberus] $msg on $env:COMPUTERNAME")
+    }
+    foreach ($ip in @($r.by.Keys)) {
+        $x = $r.by[$ip]
+        $why = if ($x.syn -ge $f.syn) { "$($x.syn) half-open connections (SYN flood)" } elseif ($x.est -ge $f.conn) { "$($x.est) open connections" } else { $null }
+        if (-not $why) { continue }
+        $t = Format-Target $ip                  # null for LAN / private addresses: never banned
+        if (-not $t) { continue }
+        if (Test-InWhitelist $t @(Get-SafeAddresses)) { continue }   # CDN / DNS / payment / hub addresses
+        if ($script:FloodSeen.ContainsKey($t) -and ($now - $script:FloodSeen[$t]).TotalMinutes -lt 30) { continue }   # once per IP per 30 min
+        if ($script:FloodSeen.Count -gt 5000) { $script:FloodSeen.Clear() }
+        $script:FloodSeen[$t] = $now
+        if ($f.block -and $Live) {
+            try { Add-Content -Path $FloodLog -Value "$($now.ToString('s'))  $t  $why" } catch { }
+            Ban-Escalated $t 'flood'
+        } else {
+            try { Add-Content -Path $FloodLog -Value "$($now.ToString('s'))  $t  $why  (alert only)" } catch { }
+            Say "FLOOD $t : $why (alert only)" 'Yellow'
+            [void](Send-Telegram "[Cerberus] flood from $t ($why) on $env:COMPUTERNAME (alert only)")
+        }
+    }
+}
+
+function Invoke-Flood([string[]]$a) {
+    $sub = if ($a) { $a[0] } else { 'status' }
+    $f = Get-Flood
+    switch ($sub) {
+        'status' {
+            Say "flood filter: $(if ($f.on) { 'ON' } else { 'OFF' }), mode: $(if ($f.block) { 'BAN' } else { 'alert only' })   limits per IP: $($f.conn) open / $($f.syn) half-open   SYN-flood alert at $($f.total) half-open in total"
+            $r = Get-InboundCounts
+            $top = @($r.by.GetEnumerator() | Sort-Object { $_.Value.est + $_.Value.syn } -Descending | Select-Object -First 5)
+            Say "inbound right now: $(@($r.by.Keys).Count) remote IPs, $($r.half) half-open"
+            foreach ($e in $top) { Say ("  {0,-18} {1} open, {2} half-open" -f $e.Key, $e.Value.est, $e.Value.syn) }
+        }
+        { $_ -in 'on', 'off', 'block', 'alert' } {
+            if (-not (Require-Live)) { Say "[preview] would set the flood filter: $sub. Add -Apply." 'Yellow'; return }
+            switch ($sub) { 'on' { $f.on = $true } 'off' { $f.on = $false } 'block' { $f.on = $true; $f.block = $true } 'alert' { $f.on = $true; $f.block = $false } }
+            Save-Flood $f; Restart-WatchTask
+            Say "flood filter: $(if ($f.on) { 'ON' } else { 'OFF' }), mode: $(if ($f.block) { 'BAN' } else { 'alert only' })"
+        }
+        'set' {
+            $n = 0
+            if ($a.Count -lt 3 -or $a[1] -notin 'conn', 'syn', 'total' -or -not [int]::TryParse($a[2], [ref]$n) -or $n -lt 5) { Fail 'usage: flood set conn|syn|total NUMBER   (conn = open connections per IP, syn = half-open per IP, total = SYN-flood alert)' }
+            if (-not (Require-Live)) { Say "[preview] would set flood $($a[1]) = $n. Add -Apply." 'Yellow'; return }
+            $f[$a[1]] = $n; Save-Flood $f; Restart-WatchTask
+            Say "flood $($a[1]) = $n"
+        }
+        'hits' { if (Test-Path $FloodLog) { Get-Content $FloodLog -Tail 20 } else { Say '(no floods caught yet)' } }
+        default { Fail 'flood status | on | off | block | alert | set conn|syn|total N | hits' }
+    }
+}
+
 # ---------------------------------------------------------------- your own CrowdSec: Cerberus Hub client
 $HubFile = Join-Path $Dir 'hub.json'
 $script:HubStarted = $false
@@ -1415,7 +1898,10 @@ function Get-IntegritySnapshot {
         $start = Get-ChildItem "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp" -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }
         $snap['startup folder'] = & $hashText (($start | Sort-Object) -join ';')
     } catch { }
-    try { $snap['hosts file'] = (Get-FileHash -Path "$env:SystemRoot\System32\drivers\etc\hosts" -Algorithm SHA256).Hash } catch { }
+    try {
+        # without a Cerberus block: the whole file (as before). With one: only your own entries, so DNS list updates do not alert
+        $snap['hosts file'] = if (Test-HostsBlock) { & $hashText ((Get-HostsOwnLines) -join "`n") } else { (Get-FileHash -Path $HostsFile -Algorithm SHA256).Hash }
+    } catch { }
     try { $snap['rdp enabled'] = & $hashText ((Get-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -ErrorAction Stop).fDenyTSConnections) } catch { }
     try { $snap['dns servers'] = & $hashText (((Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction Stop).ServerAddresses | Sort-Object) -join ',') } catch { }
     $snap
@@ -1530,11 +2016,14 @@ function Uninstall-Cerberus([bool]$yes) {
         else { Say "[preview] would remove scheduled task '$t'" 'Yellow' }
     }
     Clear-FirewallGroups
+    try { Remove-HostsBlock } catch { Say "hosts file: $($_.Exception.Message)" 'Red' }
     Say "uninstalled. Your lists and ban history stay in $Dir (delete the folder to remove them)."
 }
 
 function Disable-Cerberus([string]$minutes) {
     Clear-FirewallGroups
+    try { Remove-HostsBlock } catch { Say "hosts file: $($_.Exception.Message)" 'Red' }
+    if ($Live) { $Cfg['disabled'] = $true; Save-Config $Cfg }
     if ($minutes -and $Live) {
         $run = "-NoProfile -ExecutionPolicy Bypass -File `"$(Get-ScriptPath)`" enable -Apply"
         Register-ScheduledTask -TaskName 'Cerberus Re-enable' -Force `
@@ -1555,6 +2044,8 @@ function Enable-Cerberus {
     Update-Feeds
     Update-Geo
     if ((Get-StrictPorts).Count) { Update-Strict }
+    if ($Live -and $Cfg.ContainsKey('disabled') -and $Cfg.disabled) { $Cfg['disabled'] = $false; Save-Config $Cfg }
+    if ((Get-DnsCfg).on -and (Test-Path $DnsCache)) { $n = Apply-DnsBlocker; Say "DNS blocker: $n domains blocked" }
 }
 
 # ---------------------------------------------------------------- blocked-connection counters
@@ -1646,6 +2137,10 @@ function Show-Status {
     Say "Ransomware shield : $(if ($shs.on) { 'ON, action ' + $shs.action } else { 'OFF  (enable: shield on)' })$(if ($Cfg.ContainsKey('panic') -and $Cfg.panic) { '   ** PANIC MODE: rules removed, run: enable **' })"
     Say "Country blocks    : $(if (@($s.countries).Count) { (@($s.countries) | ForEach-Object { $_.ToUpper() }) -join ', ' } else { 'none' })   telegram: $(if ((Get-Telegram) -and (Get-Telegram).enabled -ne $false) { 'ON' } else { 'OFF' })   bait files: $((Get-BaitFiles).Count)"
     Say "Tripwire ports    : $(if ($tw.ports.Count) { $tw.ports -join ', ' } else { 'none (add with: tripwire add 23 2323 3306)' })"
+    $pgs = Get-PortGuard; $sp = @(Get-StrictPorts)
+    Say "Strict ports      : $(if ($sp.Count) { $sp -join ', ' } else { 'none (add with: strict add 3389 445)' })   port guard: $(if ($pgs.on) { Get-PortGuardMode $pgs } else { 'OFF' })"
+    $dn = Get-DnsCfg; $fl = Get-Flood
+    Say "DNS blocker       : $(if ($dn.on) { 'ON' } else { 'OFF (dns on)' })   flood filter: $(if ($fl.on) { $(if ($fl.block) { 'ON, ban' } else { 'ON, alert only' }) } else { 'OFF' }) ($($fl.conn) open / $($fl.syn) half-open per IP)"
     Say "Feed cap          : $($Cfg.maxEntries) entries   jail: $($Cfg.threshold) failed logons / $($Cfg.window)s"
     foreach ($t in $tasks) { Say $t }
     Say ''
@@ -1754,7 +2249,7 @@ function Show-Menu {
     Show-Banner
     $items = '1 Unban', '2 Ban', '3 Malware Blacklist (update feeds)', '4 Whitelist', '5 Import IP List', '6 Deport IP List',
              '7 Save', '8 Restart Cerberus', '9 Temporarily Disable Cerberus', '10 Update Cerberus', '11 Settings',
-             '12 Debug Options', '13 Stats', '14 Install Cerberus', '15 Uninstall', '16 Tripwire Ports', '17 Country Blocks', '18 Telegram Alerts', '19 Trusted Users', '20 Why is this blocked?', '21 Bait Files', '22 Ransomware Shield', '23 Panic / Safe Mode', '24 Local Dashboard', '25 Strict Ports', '26 Hub (own CrowdSec)', '27 Blacklist', '28 Safe-list', '29 Integrity watch', '30 Self-check (audit)'
+             '12 Debug Options', '13 Stats', '14 Install Cerberus', '15 Uninstall', '16 Tripwire Ports', '17 Country Blocks', '18 Telegram Alerts', '19 Trusted Users', '20 Why is this blocked?', '21 Bait Files', '22 Ransomware Shield', '23 Panic / Safe Mode', '24 Local Dashboard', '25 Strict Ports', '26 Hub (own CrowdSec)', '27 Blacklist', '28 Safe-list', '29 Integrity watch', '30 Self-check (audit)', '31 Port Guard (new open ports)', '32 DNS Blocker (hosts file)', '33 Flood Filter'
     while ($true) {
         Write-Host ''
         Show-Status
@@ -1792,6 +2287,9 @@ function Show-Menu {
             '28' { Invoke-Safelist @($(Read-Host 'safelist: list / update [list]')) }
             '29' { Invoke-Integrity @($(Read-Host 'integrity: check / accept [check]')) }
             '30' { Invoke-Audit }
+            '31' { $act = Read-Host 'ports: status / list / baseline / on / off / alert / strict / block / public / allow / unblock / hits [status]'; $more = if ($act -in 'allow', 'unblock') { @(Read-Host 'port (or all)') } elseif ($act -eq 'public') { @((Read-Host 'add|remove PORT') -split '\s+') } else { @() }; Invoke-Ports @(@($(if ($act) { $act } else { 'status' })) + @($more | Where-Object { $_ })) }
+            '32' { $act = Read-Host 'dns: status / on / off / update / block / unblock / allow / unallow / test [status]'; $more = if ($act -in 'block', 'unblock', 'allow', 'unallow', 'test') { Read-Host 'domain' } else { '' }; Invoke-Dns @(@($(if ($act) { $act } else { 'status' })) + @($more | Where-Object { $_ })) }
+            '33' { $act = Read-Host 'flood: status / on / off / block / alert / set / hits [status]'; $more = if ($act -eq 'set') { @((Read-Host 'conn|syn|total NUMBER') -split '\s+' | Where-Object { $_ }) } else { @() }; Invoke-Flood @(@($(if ($act) { $act } else { 'status' })) + $more) }
             '27' { $act = Read-Host 'blacklist: list / add / remove / import / deport [list]'; $more = if ($act -in 'add', 'remove', 'import', 'deport') { Read-Host 'IP, CIDR, file or URL' } else { '' }; Invoke-Blacklist @(@($(if ($act) { $act } else { 'list' })) + @($more | Where-Object { $_ })) }
             '16' { $act = Read-Host 'tripwire: list / add / remove / bantime / hits [list]'; $more = if ($act -in 'add', 'remove', 'bantime') { Read-Host 'ports or length' } else { '' }; Invoke-Tripwire @(@($(if ($act) { $act } else { 'list' })) + @($more -split '\s+' | Where-Object { $_ })) }
             { $_ -in 'e', 'exit', 'q', 'quit' } { return }
@@ -1811,7 +2309,7 @@ function Invoke-Command-Line([string[]]$argv) {
         'menu' { Show-Menu }
         'status' { Show-Status }
         'stats' { Show-Stats }
-        'update' { Update-Feeds }
+        'update' { Update-Feeds; Update-DnsBlocker }
         'ban' { if (-not $a) { Fail 'usage: ban IP [seconds|perm]' }; Add-Ban $a[0] $(if ($a.Count -gt 1) { $a[1] } else { 'perm' }) }
         'unban' { if (-not $a) { Fail 'usage: unban IP|all' }; Remove-Ban $a[0] }
         'list' { (Get-State).bans | ForEach-Object { "{0,-20} {1,-18} {2}" -f $_.target, $_.reason, $(if ($_.expires -eq 0) { 'permanent' } else { [DateTimeOffset]::FromUnixTimeSeconds($_.expires).LocalDateTime }) } }
@@ -1845,6 +2343,9 @@ function Invoke-Command-Line([string[]]$argv) {
         'audit' { Invoke-Audit }
         'blacklist' { Invoke-Blacklist $a }
         'strict' { Invoke-Strict $a }
+        'ports' { Invoke-Ports $a }
+        'dns' { Invoke-Dns $a }
+        'flood' { Invoke-Flood $a }
         'portscans' { if (Test-Path $ScanLog) { Get-Content $ScanLog -Tail 20 } else { Say '(no port scans caught yet)' } }
         'webbots' { if (Test-Path $WebLog) { Get-Content $WebLog -Tail 20 } else { Say '(no web bots caught yet)' } }
         'panic' { Invoke-Panic }
@@ -1862,7 +2363,7 @@ function Invoke-Command-Line([string[]]$argv) {
             $Cfg.live = ($a[0] -eq 'live'); Save-Config $Cfg; Say "mode: $($a[0].ToUpper())"
         }
         'settings' { if ($a.Count -ge 3 -and $a[0] -eq 'set') { Set-Setting $a[1] $a[2] } else { $Cfg.GetEnumerator() | Where-Object Name -ne 'feeds' | Sort-Object Name | ForEach-Object { "{0,-14} {1}" -f $_.Name, $_.Value } } }
-        'help' { Say "commands: menu status update ban unban list whitelist geo telegram trusted why tripwire bait hub blacklist safelist integrity audit strict shield panic guard confirm dashboard webbots portscans import deport watch install uninstall disable enable restart debug mode settings`nAdd -Apply (or run: mode live) to actually change the firewall." }
+        'help' { Say "commands: menu status update ban unban list whitelist geo telegram trusted why tripwire bait hub blacklist safelist integrity audit strict ports dns flood shield panic guard confirm dashboard webbots portscans import deport watch install uninstall disable enable restart debug mode settings`nAdd -Apply (or run: mode live) to actually change the firewall." }
         default { Fail "unknown command '$cmd'. Try: help" }
     }
 }

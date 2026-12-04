@@ -61,13 +61,26 @@ class Runner:
             return subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]}: not found")
 
 
+def sshd_ports(runner):
+    """Ports sshd really listens on (custom SSH ports included), always with 22."""
+    ports = {22}
+    for line in runner.probe("ss", "-Hltnp").stdout.splitlines():
+        if '"sshd' in line:
+            cols = line.split()
+            if len(cols) >= 4 and cols[3].rpartition(":")[2].isdigit():
+                ports.add(int(cols[3].rpartition(":")[2]))
+    return sorted(ports)
+
+
 def ssh_peers(runner):
     if IS_PF:
         return pf.ssh_peers(runner)
     """IPs of currently established SSH sessions, so init can never lock you out."""
     if not shutil.which("ss"):
         return []
-    out = runner.probe("ss", "-Htn", "state", "established", "( sport = :22 )").stdout
+    ports = sshd_ports(runner)
+    filt = "( " + " or ".join(f"sport = :{p}" for p in ports) + " )"
+    out = runner.probe("ss", "-Htn", "state", "established", filt).stdout
     peers = set()
     for line in out.splitlines():
         cols = line.split()
