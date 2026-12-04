@@ -32,6 +32,11 @@ UPNP_MODE="all"              # all (IoT devices excluded) | approved (only upnp.
 [ -r "$CONF" ] && . "$CONF"
 
 say() { printf '%s\n' "$*"; }
+have() { # is a program installed? (some router shells have no 'command' builtin)
+  which "$1" >/dev/null 2>&1 && return 0
+  for hv_d in /usr/sbin /sbin /usr/bin /bin /opt/bin /opt/sbin; do [ -x "$hv_d/$1" ] && return 0; done
+  return 1
+}
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
 nlines() { [ -r "$1" ] && wc -l < "$1" || echo 0; }
@@ -992,7 +997,7 @@ build_extra() { # called from build_rules
     iptables -t mangle -I PREROUTING 1 -i "$WAN" -j CERBERUS_STRICTU
   fi
   # --- IPv6 twin of the strict ports (no IPv6 whitelist on the router: every Internet source is dropped)
-  if command -v ip6tables >/dev/null 2>&1; then
+  if have ip6tables; then
     ip6tables -t mangle -D PREROUTING -i "$WAN" -j CERBERUS_STRICT6 2>/dev/null
     ip6tables -t mangle -N CERBERUS_STRICT6 2>/dev/null; ip6tables -t mangle -F CERBERUS_STRICT6 2>/dev/null
     s6_rules=0
@@ -1016,7 +1021,7 @@ build_extra() { # called from build_rules
     iptables -A CERBERUS_LAN -m limit --limit 10/min --limit-burst 5 -j LOG --log-prefix "CERBERUS-LAN "
     iptables -A CERBERUS_LAN -j DROP
     iptables -A CERBERUS_LAN_IN -p tcp --syn -m multiport --dports "$(admin_ports)" -j CERBERUS_LAN
-    if command -v ip6tables >/dev/null 2>&1; then          # same lock over IPv6 (link-local / ULA): trusted MACs only
+    if have ip6tables; then          # same lock over IPv6 (link-local / ULA): trusted MACs only
       ip6tables -N CERBERUS_LAN6 2>/dev/null; ip6tables -F CERBERUS_LAN6 2>/dev/null
       if ip6tables -A CERBERUS_LAN6 -m set --match-set cf_lan_mac src -j RETURN 2>/dev/null; then   # no trusted-MAC rule = no DROP
         ip6tables -A CERBERUS_LAN6 -j DROP 2>/dev/null
@@ -1161,7 +1166,7 @@ cmd_guard() {
   m="${1:-5}"; echo "$m" | grep -Eq '^[0-9]+$' || die "minutes please"
   : > "$BASE/guard.armed"
   # nohup: the timer must survive closing or reconnecting the SSH session you are testing with
-  if command -v nohup >/dev/null 2>&1; then
+  if have nohup; then
     nohup sh -c "sleep $((m * 60)); [ -f '$BASE/guard.armed' ] && sh '$SELF' rollback" >/dev/null 2>&1 &
   else
     ( trap '' HUP; sleep $((m * 60)); [ -f "$BASE/guard.armed" ] && sh "$SELF" rollback ) >/dev/null 2>&1 &
