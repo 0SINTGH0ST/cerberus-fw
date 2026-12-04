@@ -101,7 +101,7 @@ Loopback-only listeners and Cerberus's own tripwire ports are ignored; dynamic p
     cerberus dns off -Apply            take the block out again
 Written into the Windows hosts file between two marked lines; your own entries are never changed and the original
 file is backed up once (ProgramData\Cerberus\dns\hosts.original) and the previous version before every change
-(etc\hosts.cerberus-prev). Up to 80,000 domains, 9 per line, rewritten only when the list really changed. Refreshed by the update task about once a day.
+(etc\hosts.cerberus-prev). Up to 80,000 domains, one per line, rewritten only when the list really changed. Refreshed by the update task about once a day.
 Windows Update, Defender and Microsoft sign-in domains are never blocked. Browsers with "secure DNS" (DNS over
 HTTPS) can skip the hosts file: turn that off or point it at your router. panic, disable and uninstall remove it. Menu 32.
 

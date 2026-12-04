@@ -1517,9 +1517,7 @@ function Write-HostsBlock([string[]]$domains) {
     if (@($domains).Count) {
         $lines.Add('')
         $lines.Add($HostsBegin)
-        for ($i = 0; $i -lt $domains.Count; $i += 9) {          # 9 names per line: a much smaller file for the DNS Client service
-            $lines.Add('0.0.0.0 ' + ($domains[$i..([math]::Min($i + 8, $domains.Count - 1))] -join ' '))
-        }
+        foreach ($d in $domains) { $lines.Add("0.0.0.0 $d") }   # one per line: Windows treats extra names on a line as aliases of the first
         $lines.Add($HostsEnd)
     }
     $text = ($lines -join "`r`n") + "`r`n"
@@ -1600,8 +1598,14 @@ function Update-DnsBlocker([switch]$Force) {
 }
 
 function Test-DnsBlocked([string]$name) {
-    try { $ips = @([System.Net.Dns]::GetHostAddresses($name) | ForEach-Object { $_.ToString() }) } catch { return $false }
-    ($ips.Count -gt 0) -and -not @($ips | Where-Object { $_ -notin '0.0.0.0', '::' }).Count
+    # blocked = the name gives no usable address: only 0.0.0.0 / ::, or Windows answers "no data" / "not found"
+    try { $ips = @([System.Net.Dns]::GetHostAddresses($name) | ForEach-Object { $_.ToString() }) }
+    catch {
+        $se = $_.Exception.InnerException
+        if ($se -is [System.Net.Sockets.SocketException] -and $se.SocketErrorCode -in 'NoData', 'HostNotFound') { return $true }
+        return $false                                     # no network / timeout: cannot tell
+    }
+    -not @($ips | Where-Object { $_ -notin '0.0.0.0', '::' }).Count
 }
 
 function Invoke-Dns([string[]]$a) {
