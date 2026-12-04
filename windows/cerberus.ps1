@@ -1461,10 +1461,11 @@ function Get-DnsCfg {
 function Save-DnsCfg($d) { $Cfg['dns'] = $d; Save-Config $Cfg }
 
 function Read-DomainFile([string]$file) {
-    if (-not (Test-Path $file)) { return , @() }
+    # returns the domains one by one: always call it as @(Read-DomainFile ...)
+    if (-not (Test-Path $file)) { return }
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($l in [IO.File]::ReadAllLines($file)) { $t = $l.Trim().ToLowerInvariant(); if ($t -and -not $t.StartsWith('#')) { $out.Add($t) } }
-    , $out.ToArray()
+    $out.ToArray()
 }
 
 function Test-ValidDomain([string]$d) { $d -match '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' -and $d -notmatch '^[\d.]+$' }
@@ -1566,7 +1567,7 @@ function Build-DnsList($d) {
         }
         Say "dns list: $n domains from $u"
     }
-    , $out.ToArray()
+    $out.ToArray()                                       # one by one: the caller collects them with @(...)
 }
 
 function Apply-DnsBlocker {
