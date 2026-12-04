@@ -18,7 +18,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Version = '0.2-win'
+$Version = '0.3-win'
 $Dir = Join-Path $env:ProgramData 'Cerberus'
 $StateFile = Join-Path $Dir 'state.json'
 $ConfigFile = Join-Path $Dir 'config.json'
@@ -49,10 +49,19 @@ function Test-Admin {
 }
 
 # ---------------------------------------------------------------- config + state
+function Read-JsonFile([string]$file) {
+    # the file, or its .bak when the file is empty / half-written
+    foreach ($f in $file, "$file.bak") {
+        if (-not (Test-Path $f)) { continue }
+        try { $t = [IO.File]::ReadAllText($f); if ($t -and $t.Trim()) { return ($t | ConvertFrom-Json) } } catch { }
+    }
+    $null
+}
+
 function Get-Config {
     $cfg = @{ live = $false; trustDays = 14; geoMax = 5000; scanPorts = 12; maxEntries = 10000; threshold = 5; window = 300; feeds = $DefaultFeeds; outbound = $true }
-    if (Test-Path $ConfigFile) {
-        $j = Get-Content $ConfigFile -Raw | ConvertFrom-Json
+    $j = Read-JsonFile $ConfigFile
+    if ($j) {
         foreach ($p in $j.PSObject.Properties) { $cfg[$p.Name] = $p.Value }
     }
     foreach ($u in $DefaultFeeds) { if (@($cfg.feeds) -notcontains $u) { $cfg.feeds = @($cfg.feeds) + $u } }   # new built-in feeds (C2) reach old configs
@@ -60,8 +69,17 @@ function Get-Config {
 }
 
 function Save-Config($cfg) {
+    # crash-safe: write a temp file, keep the previous config as .bak, then swap
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
-    ConvertTo-Json -InputObject $cfg -Depth 5 | Set-Content -Path $ConfigFile -Encoding UTF8
+    $tmp = "$ConfigFile.$PID.tmp"                 # per process: the watch task and a command never share a temp file
+    ConvertTo-Json -InputObject $cfg -Depth 5 | Set-Content -Path $tmp -Encoding UTF8
+    for ($i = 1; $i -le 5; $i++) {
+        try {
+            if (Test-Path $ConfigFile) { Copy-Item -Path $ConfigFile -Destination "$ConfigFile.bak" -Force }
+            Move-Item -Path $tmp -Destination $ConfigFile -Force
+            break
+        } catch { if ($i -eq 5) { Remove-Item $tmp -ErrorAction SilentlyContinue; throw }; Start-Sleep -Milliseconds 300 }
+    }
 }
 
 function Get-State {
@@ -176,7 +194,7 @@ function Set-FirewallGroup([string]$group, [string[]]$targets, [string]$label) {
 }
 
 function Clear-FirewallGroups {
-    foreach ($g in $GroupFeed, $GroupBans, $GroupGeo, $GroupStrict, $GroupPorts) {
+    foreach ($g in $GroupFeed, $GroupBans, $GroupGeo, $GroupStrict, $GroupPorts, $GroupOut) {
         if ($Live) { Get-NetFirewallRule -Group $g -ErrorAction SilentlyContinue | Remove-NetFirewallRule }
         else { Say "[preview] would remove all rules in group '$g'" 'Yellow' }
     }
@@ -225,7 +243,7 @@ function Update-Feeds {
         & { for ($i = 0; $i -lt $targets.Count; $i++) { "$($targets[$i]),$($script:FeedNames[$i])" } } | Set-Content -Path (Join-Path $Dir 'feed-src.csv') -Encoding ASCII
     }
     if (@($s.countries).Count) { Update-Geo }
-    if ((Get-StrictPorts).Count) { Update-Strict }
+    if ((Get-StrictPorts).Count + (Get-StrictUdpPorts).Count) { Update-Strict }
 }
 
 # ---------------------------------------------------------------- bans
@@ -424,7 +442,8 @@ function Watch-Logons {
             }
         }
         $tick++
-        if ($tick % 10 -eq 0) { try { Check-Flood } catch { } }
+        if ($tick % 5 -eq 0) { try { Check-NewPorts } catch { } }                       # new listening ports: every 5 s
+        if ($tick % 10 -eq 0) { try { Check-Flood } catch { }; try { Check-Outbound } catch { } }
         if ($tick -lt 30) { continue }
         $tick = 0
         try { $script:Cfg = Get-Config } catch { }      # pick up settings changed from the command line (strict, dns, flood ...)
@@ -436,7 +455,6 @@ function Watch-Logons {
         $script:IntegN++
         if ($script:IntegN % 10 -eq 0) { try { Invoke-Integrity @() } catch { } }
         try { Update-StrictIfChanged } catch { }
-        try { Check-NewPorts } catch { }
         $script:DashN++
         if ((Test-Path $DashFile) -and ($script:DashN % 10 -eq 0)) { try { Write-Dashboard } catch { } }
         $s = Get-State
@@ -1184,12 +1202,19 @@ $script:StrictSig = $null
 function ConvertFrom-Long([long]$n) { '{0}.{1}.{2}.{3}' -f (($n -shr 24) -band 255), (($n -shr 16) -band 255), (($n -shr 8) -band 255), ($n -band 255) }
 
 function Get-StrictPorts { if ($Cfg.ContainsKey('strictPorts') -and $Cfg.strictPorts) { @($Cfg.strictPorts | ForEach-Object { [int]$_ }) } else { @() } }
+function Get-StrictUdpPorts { if ($Cfg.ContainsKey('strictUdpPorts') -and $Cfg.strictUdpPorts) { @($Cfg.strictUdpPorts | ForEach-Object { [int]$_ }) } else { @() } }
+function Test-StrictLanTrusted { $Cfg.ContainsKey('strictLan') -and $Cfg.strictLan -eq 'trusted' }
+function Get-StrictLanAllow { if ($Cfg.ContainsKey('strictLanAllow') -and $Cfg.strictLanAllow) { @($Cfg.strictLanAllow | ForEach-Object { [string]$_ }) } else { @() } }
 
 function Get-StrictRanges {
     $s = Get-State
     $spans = New-Object System.Collections.ArrayList
-    foreach ($p in $PrivateSpans) { [void]$spans.Add([pscustomobject]@{ S = [long]$p[0]; E = [long]$p[1] }) }
-    foreach ($w in (@($s.whitelist) + @(Get-OwnAddresses) + @(Get-TrustedIps $s))) {
+    # LAN: every private range (default), or in 'strict lan trusted' mode only loopback + the LAN devices you listed
+    $lan = $PrivateSpans
+    if (Test-StrictLanTrusted) { $lan = @((Get-Span '127.0.0.0/8'), (Get-Span '100.64.0.0/10')) }   # two [start,end] pairs: loopback + Tailscale/CGNAT
+    foreach ($p in $lan) { [void]$spans.Add([pscustomobject]@{ S = [long]$p[0]; E = [long]$p[1] }) }
+    $extra = if (Test-StrictLanTrusted) { @(Get-StrictLanAllow) } else { @() }
+    foreach ($w in (@($s.whitelist) + @(Get-OwnAddresses) + @(Get-TrustedIps $s) + $extra)) {
         $t = Format-Target ([string]$w) -AllowPrivate
         if ($t) { $sp = Get-Span $t; [void]$spans.Add([pscustomobject]@{ S = [long]$sp[0]; E = [long]$sp[1] }) }
     }
@@ -1210,29 +1235,85 @@ function Get-StrictRanges {
     , $out.ToArray()
 }
 
+function ConvertTo-BigV6([string]$a) {
+    $b = ([System.Net.IPAddress]::Parse($a)).GetAddressBytes()
+    [array]::Reverse($b)
+    [System.Numerics.BigInteger]::new([byte[]]($b + [byte]0))          # little-endian + a 0 byte = unsigned
+}
+function ConvertFrom-BigV6([System.Numerics.BigInteger]$n) {
+    $b = $n.ToByteArray()
+    $full = New-Object byte[] 16
+    for ($i = 0; $i -lt [math]::Min(16, $b.Length); $i++) { $full[$i] = $b[$i] }
+    [array]::Reverse($full)
+    ([System.Net.IPAddress]::new([byte[]]$full)).ToString()
+}
+function Get-V6StrictRanges {
+    # 2000::/3 minus this PC's own /64 networks (devices on your LAN) and current IPv6 RDP/SSH peers
+    $lo = ConvertTo-BigV6 '2000::'
+    $hi = ConvertTo-BigV6 '3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+    $size = [System.Numerics.BigInteger]::Pow(2, 64)
+    $ex = New-Object System.Collections.ArrayList
+    try {
+        # your own global addresses, minus Teredo (2001:0::/32) and 6to4 (2002::/16): those /64s are shared with strangers
+        foreach ($a in @(Get-NetIPAddress -AddressFamily IPv6 -ErrorAction Stop | Where-Object { $_.IPAddress -match '^[23][0-9a-f]{0,3}:' -and $_.IPAddress -notmatch '^2001:0{0,4}:|^2002:' })) {
+            $n = ConvertTo-BigV6 ($a.IPAddress -replace '%.*$', '')
+            $st = $n - ($n % $size)
+            [void]$ex.Add([pscustomobject]@{ S = $st; E = $st + $size - 1 })
+        }
+    } catch { }
+    try {
+        foreach ($ip in @(Get-NetTCPConnection -State Established -ErrorAction Stop | Where-Object { $_.LocalPort -in 3389, 22, 5985 -and $_.RemoteAddress -match '^[23][0-9a-f]{0,3}:' } | ForEach-Object { $_.RemoteAddress } | Sort-Object -Unique)) {
+            $n = ConvertTo-BigV6 $ip
+            [void]$ex.Add([pscustomobject]@{ S = $n; E = $n })
+        }
+    } catch { }
+    $out = New-Object System.Collections.Generic.List[string]
+    $cur = $lo
+    foreach ($x in @($ex | Sort-Object S)) {
+        if ($x.E -lt $cur -or $x.S -gt $hi) { continue }
+        if ($x.S -gt $cur) { $out.Add("$(ConvertFrom-BigV6 $cur)-$(ConvertFrom-BigV6 ($x.S - 1))") }
+        if ($x.E + 1 -gt $cur) { $cur = $x.E + 1 }
+    }
+    if ($cur -le $hi) { $out.Add("$(ConvertFrom-BigV6 $cur)-$(ConvertFrom-BigV6 $hi)") }
+    , $out.ToArray()
+}
+
 function Update-Strict {
     if (-not $Live) { Say '[preview] would rebuild the strict-port block rule' 'Yellow'; return }
     $ports = @(Get-StrictPorts)
+    $uports = @(Get-StrictUdpPorts)
     $old = @(Get-NetFirewallRule -Group $GroupStrict -ErrorAction SilentlyContinue)
-    if ($ports.Count) {
-        $ranges = @(Get-StrictRanges)
+    if ($ports.Count -or $uports.Count) {
+        [string[]]$ranges = Get-StrictRanges        # (no @(...): the function returns ONE array)
+        [string[]]$v6 = Get-V6StrictRanges
         $stamp = Get-Date -Format 'HHmmss'
         $i = 0
-        for ($off = 0; $off -lt $ranges.Count; $off += 1000) {
-            $chunk = $ranges[$off..([math]::Min($off + 999, $ranges.Count - 1))]
-            $i++
-            New-NetFirewallRule -DisplayName "$GroupStrict $i ($stamp)" -Group $GroupStrict -Direction Inbound -Protocol TCP `
-                -LocalPort $ports -Action Block -RemoteAddress $chunk -Profile Any -Enabled True | Out-Null
+        foreach ($pr in @(@{ proto = 'TCP'; list = $ports }, @{ proto = 'UDP'; list = $uports })) {
+            if (-not @($pr.list).Count) { continue }
+            for ($off = 0; $off -lt $ranges.Count; $off += 1000) {
+                [string[]]$chunk = $ranges[$off..([math]::Min($off + 999, $ranges.Count - 1))]
+                $i++
+                New-NetFirewallRule -DisplayName "$GroupStrict $i ($stamp)" -Group $GroupStrict -Direction Inbound -Protocol $pr.proto `
+                    -LocalPort $pr.list -Action Block -RemoteAddress $chunk -Profile Any -Enabled True | Out-Null
+            }
+            # IPv6: every Internet address (2000::/3) except your own network's /64 and open IPv6 RDP/SSH sessions;
+            # LAN link-local (fe80::) and ULA (fd00::) addresses are never blocked
+            if ($v6.Count) {
+                New-NetFirewallRule -DisplayName "$GroupStrict v6 $($pr.proto) ($stamp)" -Group $GroupStrict -Direction Inbound -Protocol $pr.proto `
+                    -LocalPort $pr.list -Action Block -RemoteAddress $v6 -Profile Any -Enabled True | Out-Null
+            }
         }
-        $script:StrictSig = $ranges -join ','
-        Say "strict ports $($ports -join ', '): open only to your whitelist, LAN and trusted logons ($($ranges.Count) blocked ranges)"
+        $script:StrictSig = ($ranges -join ',') + "|$($ports -join ',')|$($uports -join ',')|$($v6 -join ',')"
+        Say "strict ports TCP $(if ($ports.Count) { $ports -join ', ' } else { '-' }) UDP $(if ($uports.Count) { $uports -join ', ' } else { '-' }): open only to your whitelist, $(if (Test-StrictLanTrusted) { 'trusted LAN devices' } else { 'LAN' }) and trusted logons ($($ranges.Count) blocked IPv4 ranges + all Internet IPv6)"
     }
     if ($old.Count) { $old | Remove-NetFirewallRule }
 }
 
 function Update-StrictIfChanged {
-    if (-not (Get-StrictPorts).Count) { return }
-    $sig = (Get-StrictRanges) -join ','
+    if (-not ((Get-StrictPorts).Count + (Get-StrictUdpPorts).Count)) { return }
+    [string[]]$ranges = Get-StrictRanges
+    [string[]]$v6 = Get-V6StrictRanges
+    $sig = ($ranges -join ',') + "|$((Get-StrictPorts) -join ',')|$((Get-StrictUdpPorts) -join ',')|$($v6 -join ',')"
     if ($sig -ne $script:StrictSig) { Update-Strict }
 }
 
@@ -1242,8 +1323,46 @@ function Invoke-Strict([string[]]$a) {
     $ports = @(Get-StrictPorts)
     switch ($sub) {
         'list' {
-            Say "strict ports: $(if ($ports.Count) { $ports -join ', ' } else { '(none)' })"
-            Say 'Only whitelisted, LAN and recently-logged-in (trusted) addresses can reach them. Everyone else is blocked and banned. Add with: strict add 3389'
+            $up = @(Get-StrictUdpPorts)
+            Say "strict ports: TCP $(if ($ports.Count) { $ports -join ', ' } else { '(none)' })   UDP $(if ($up.Count) { $up -join ', ' } else { '(none)' })   LAN: $(if (Test-StrictLanTrusted) { 'trusted devices only: ' + (@(Get-StrictLanAllow) -join ', ') } else { 'whole LAN' })"
+            Say 'Only whitelisted, LAN and recently-logged-in (trusted) addresses can reach them; Internet IPv6 is blocked. Everyone else is blocked and banned. Add with: strict add 3389'
+        }
+        'udp' {
+            $act = if ($vals) { $vals[0] } else { 'list' }
+            $nums = foreach ($v in @($vals | Select-Object -Skip 1)) { $n = 0; if (-not [int]::TryParse($v, [ref]$n) -or $n -lt 1 -or $n -gt 65535) { Fail "port '$v' is not valid" }; $n }
+            $up = @(Get-StrictUdpPorts)
+            if ($act -in 'add', 'remove') {
+                if (-not @($nums).Count) { Fail "usage: strict udp $act PORT [PORT...]" }
+                if (-not (Require-Live)) { Say "[preview] would $act strict UDP ports $($nums -join ', '). Add -Apply." 'Yellow'; return }
+                $Cfg['strictUdpPorts'] = if ($act -eq 'add') { @($up + $nums | Sort-Object -Unique) } else { @($up | Where-Object { $_ -notin $nums }) }
+                Save-Config $Cfg; Update-Strict
+            }
+            Say "strict UDP ports: $(if (@(Get-StrictUdpPorts).Count) { @(Get-StrictUdpPorts) -join ', ' } else { '(none)' })"
+        }
+        'lan' {
+            $act = if ($vals) { $vals[0] } else { 'list' }
+            $allow = @(Get-StrictLanAllow)
+            switch ($act) {
+                'on' {
+                    if (-not (Require-Live)) { Say '[preview] strict lan on: strict ports open only to the LAN devices you trust (not your whole LAN). Add -Apply.' 'Yellow'; return }
+                    $me = @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -in 3389, 22, 5985 } | ForEach-Object { $_.RemoteAddress } | Where-Object { $_ -match '^(\d{1,3}\.){3}\d{1,3}$' } | Sort-Object -Unique)
+                    foreach ($ip in $me) { if ($allow -notcontains $ip) { $allow += $ip; Say "trusted your open RDP/SSH session: $ip" } }
+                    $Cfg['strictLanAllow'] = @($allow); $Cfg['strictLan'] = 'trusted'; Save-Config $Cfg
+                    Set-Guard 5
+                    Update-Strict; Restart-WatchTask
+                    Say "strict ports now open only to: your whitelist, this PC, trusted logons, Tailscale (100.64.0.0/10) and LAN devices $(if ($allow.Count) { $allow -join ', ' } else { '(none listed)' }). If everything still works: cerberus confirm"
+                    Say 'If you reach this PC through a VPN (e.g. the router WireGuard server), trust that subnet too: strict lan trust 10.6.0.0/24 -Apply' 'Yellow'
+                }
+                'off' { if (Require-Live) { $Cfg['strictLan'] = 'all'; Save-Config $Cfg; Update-Strict; Restart-WatchTask }; Say 'strict ports: whole LAN allowed again' }
+                { $_ -in 'trust', 'untrust' } {
+                    $t = if ($vals.Count -gt 1) { Format-Target $vals[1] -AllowPrivate } else { $null }
+                    if (-not $t) { Fail "usage: strict lan $act IP|CIDR   (e.g. 192.168.50.133)" }
+                    $allow = if ($act -eq 'trust') { @($allow + $t | Sort-Object -Unique) } else { @($allow | Where-Object { $_ -ne $t }) }
+                    if (Require-Live) { $Cfg['strictLanAllow'] = @($allow); Save-Config $Cfg; Update-Strict; Restart-WatchTask }
+                    Say "trusted LAN devices: $(if ($allow.Count) { $allow -join ', ' } else { '(none)' })"
+                }
+                default { Say "strict lan: $(if (Test-StrictLanTrusted) { 'ON (trusted devices only)' } else { 'OFF (whole LAN allowed)' })   trusted: $(if ($allow.Count) { $allow -join ', ' } else { '(none)' })   usage: strict lan on|off|trust IP|untrust IP" }
+            }
         }
         'add' {
             if (-not $vals) { Fail 'usage: strict add PORT [PORT...]   for example: strict add 3389 445 5985' }
@@ -1264,7 +1383,7 @@ function Invoke-Strict([string[]]$a) {
             if (Require-Live) { $Cfg['strictPorts'] = @($ports | Where-Object { $_ -notin $gone }); Save-Config $Cfg; Update-Strict }
             Say "strict ports removed: $($vals -join ', ')"
         }
-        default { Fail 'strict list | add PORT.. | remove PORT..' }
+        default { Fail 'strict list | add PORT.. | remove PORT.. | udp add|remove PORT.. | lan on|off|trust IP|untrust IP' }
     }
 }
 
@@ -1279,9 +1398,9 @@ $PortsLog = Join-Path $Dir 'ports.log'
 $script:PortsAlerted = @{}
 
 function Get-PortGuard {
-    $p = @{ on = $false; block = $false; strict = $false; baseline = @(); allow = @(); public = @(80, 443) }
+    $p = @{ on = $false; block = $false; strict = $false; strictUdp = $false; baseline = @(); allow = @(); public = @(80, 443) }
     if ($Cfg.ContainsKey('portGuard') -and $Cfg.portGuard) {
-        foreach ($k in 'on', 'block', 'strict') { if ($null -ne $Cfg.portGuard.$k) { $p[$k] = [bool]$Cfg.portGuard.$k } }
+        foreach ($k in 'on', 'block', 'strict', 'strictUdp') { if ($null -ne $Cfg.portGuard.$k) { $p[$k] = [bool]$Cfg.portGuard.$k } }
         if ($null -ne $Cfg.portGuard.public) { $p.public = @($Cfg.portGuard.public | ForEach-Object { [int]$_ }) }
         foreach ($k in 'baseline', 'allow') { if ($Cfg.portGuard.$k) { $p[$k] = @($Cfg.portGuard.$k | ForEach-Object { [string]$_ }) } }
     }
@@ -1293,9 +1412,26 @@ function Get-PortKey([string]$proto, [string]$path, [int]$port) {
     '{0}|{1}|{2}' -f $proto, $path.ToLowerInvariant(), $(if ($port -ge 49152) { 'dyn' } else { "$port" })
 }
 
+$script:ProcCache = @{}
+$script:ProcCacheAt = Get-Date
+function Get-ProcInfo([int]$procId) {
+    # program name + path for a PID, cached (cleared every 10 min so reused PIDs are looked up again)
+    if (((Get-Date) - $script:ProcCacheAt).TotalMinutes -ge 10) { $script:ProcCache = @{}; $script:ProcCacheAt = Get-Date }
+    if ($script:ProcCache.ContainsKey($procId)) { return $script:ProcCache[$procId] }
+    $name = '?'; $path = 'unknown'
+    if ($procId -eq 4) { $name = 'System'; $path = 'System' }
+    else {
+        try { $gp = Get-Process -Id $procId -ErrorAction Stop; $name = $gp.ProcessName + '.exe'; if ($gp.Path) { $path = $gp.Path } } catch { }
+        if ($path -eq 'unknown') {
+            try { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction Stop; if ($c) { $name = $c.Name; if ($c.ExecutablePath) { $path = $c.ExecutablePath } } } catch { }
+        }
+    }
+    $info = [pscustomobject]@{ Name = $name; Path = $path }
+    $script:ProcCache[$procId] = $info
+    $info
+}
+
 function Get-ExposedListeners {
-    $procs = @{}
-    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object { $procs[[int]$_.ProcessId] = $_ }
     $raw = @()
     $raw += Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Proto = 'TCP'; Addr = $_.LocalAddress; Port = [int]$_.LocalPort; ProcId = [int]$_.OwningProcess } }
     $raw += Get-NetUDPEndpoint -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Proto = 'UDP'; Addr = $_.LocalAddress; Port = [int]$_.LocalPort; ProcId = [int]$_.OwningProcess } }
@@ -1303,9 +1439,8 @@ function Get-ExposedListeners {
     foreach ($l in $raw) {
         if ($l.Addr -match '^127\.' -or $l.Addr -eq '::1') { continue }
         if ($l.Proto -eq 'TCP' -and $trip -contains $l.Port) { continue }   # Cerberus's own tripwire listeners
-        $p = $procs[$l.ProcId]
-        $path = if ($p -and $p.ExecutablePath) { $p.ExecutablePath } elseif ($l.ProcId -eq 4) { 'System' } else { 'unknown' }
-        [pscustomobject]@{ Proto = $l.Proto; Addr = $l.Addr; Port = $l.Port; ProcId = $l.ProcId; Name = $(if ($p) { $p.Name } else { '?' }); Path = $path; Key = (Get-PortKey $l.Proto $path $l.Port) }
+        $pi = Get-ProcInfo $l.ProcId
+        [pscustomobject]@{ Proto = $l.Proto; Addr = $l.Addr; Port = $l.Port; ProcId = $l.ProcId; Name = $pi.Name; Path = $pi.Path; Key = (Get-PortKey $l.Proto $pi.Path $l.Port) }
     }
 }
 
@@ -1328,18 +1463,19 @@ function Block-Listener($l) {
     $true
 }
 
-function Lock-StrictPort([int]$port) {
-    # put one TCP port under the strict rule: only whitelist / LAN / trusted logons may connect
+function Lock-StrictPort([int]$port, [switch]$Udp) {
+    # put one port under the strict rule: only whitelist / LAN / trusted logons may connect
     $script:Cfg = Get-Config                      # the watch task's copy may be old: never save stale settings over newer ones
-    $ports = @(Get-StrictPorts)
+    $key = if ($Udp) { 'strictUdpPorts' } else { 'strictPorts' }
+    $ports = @(if ($Udp) { Get-StrictUdpPorts } else { Get-StrictPorts })     # @() outside the if: one port must stay an array
     if ($ports -contains $port) { return 'already strict' }
-    $script:Cfg['strictPorts'] = @($ports + $port | Sort-Object -Unique)
+    $script:Cfg[$key] = @($ports + $port | Sort-Object -Unique)
     Save-Config $script:Cfg
     Update-Strict
-    'locked to whitelist/LAN (strict port)'
+    "locked to whitelist/LAN (strict $(if ($Udp) { 'UDP ' })port)"
 }
 
-function Get-PortGuardMode($pg) { if ($pg.block) { 'ALERT + BLOCK' } elseif ($pg.strict) { 'ALERT + STRICT (new ports: whitelist/LAN only)' } else { 'alert only' } }
+function Get-PortGuardMode($pg) { if ($pg.block) { 'ALERT + BLOCK' } elseif ($pg.strict) { "ALERT + STRICT (new $(if ($pg.strictUdp) { 'TCP+UDP' } else { 'TCP' }) ports: whitelist/LAN only)" } else { 'alert only' } }
 
 function Check-NewPorts {
     $pg = Get-PortGuard
@@ -1350,8 +1486,8 @@ function Check-NewPorts {
         $msg = "NEW open port: $($l.Proto) $($l.Addr):$($l.Port)  $($l.Name) (PID $($l.ProcId))  $($l.Path)"
         $blocked = $false
         if ($pg.block -and $Live) { try { $blocked = Block-Listener $l } catch { $msg += "  (block failed: $($_.Exception.Message))" } }
-        elseif ($pg.strict -and $Live -and $l.Proto -eq 'TCP' -and $l.Port -lt 49152 -and @($pg.public) -notcontains $l.Port) {
-            try { $msg += "  -> $(Lock-StrictPort $l.Port)" } catch { $msg += "  (strict failed: $($_.Exception.Message))" }
+        elseif ($pg.strict -and $Live -and $l.Port -lt 49152 -and @($pg.public) -notcontains $l.Port -and ($l.Proto -eq 'TCP' -or ($pg.strictUdp -and $l.Port -notin 53, 67, 68, 123, 137, 138, 500, 1900, 3702, 4500, 5353, 5355))) {
+            try { $msg += "  -> $(Lock-StrictPort $l.Port -Udp:($l.Proto -eq 'UDP'))" } catch { $msg += "  (strict failed: $($_.Exception.Message))" }
         }
         if ($blocked) { $msg += '  -> inbound BLOCKED' }
         Add-Content -Path $PortsLog -Value ("{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg)
@@ -1391,6 +1527,12 @@ function Invoke-Ports([string[]]$a) {
         'block' { if (Require-Live) { $pg.block = $true; $pg.strict = $false; Save-PortGuard $pg; Restart-WatchTask }; Say 'port guard mode: ALERT + BLOCK (new ports blocked for everyone)' }
         'strict' { if (Require-Live) { $pg.block = $false; $pg.strict = $true; Save-PortGuard $pg; Restart-WatchTask }; Say 'port guard mode: ALERT + STRICT (new TCP ports open only to your whitelist, LAN and trusted logons)' }
         'alert' { if (Require-Live) { $pg.block = $false; $pg.strict = $false; Save-PortGuard $pg; Restart-WatchTask }; Say 'port guard mode: alert only' }
+        'strictudp' {
+            if ($a.Count -lt 2 -or $a[1] -notin 'on', 'off') { Fail 'usage: ports strictudp on|off   (strict mode also locks new fixed UDP ports)' }
+            if (Require-Live) { $pg.strictUdp = ($a[1] -eq 'on'); Save-PortGuard $pg; Restart-WatchTask }
+            Say "new UDP ports: $(if ($a[1] -eq 'on') { 'locked to whitelist/LAN in strict mode (ports 49152+ and public ports only alert)' } else { 'only reported' })"
+        }
+        'audit' { Show-PortAudit $pg }
         'public' {
             if ($a.Count -lt 3 -or $a[1] -notin 'add', 'remove') { Fail 'usage: ports public add|remove PORT [PORT...]   (public ports only alert, they are never auto-strict)' }
             $nums = foreach ($v in @($a | Select-Object -Skip 2)) { $n = 0; if (-not [int]::TryParse($v, [ref]$n) -or $n -lt 1 -or $n -gt 65535) { Fail "port '$v' is not valid" }; $n }
@@ -1422,7 +1564,211 @@ function Invoke-Ports([string[]]$a) {
             Say "removed $($rules.Count) port guard rule(s)"
         }
         'hits' { if (Test-Path $PortsLog) { Get-Content $PortsLog -Tail 20 } else { Say '(no new ports seen yet)' } }
-        default { Fail 'ports status | list | baseline | on | off | alert | strict | block | public add|remove PORT | allow PORT [PROGRAM] [TCP|UDP] | unblock PORT|all | hits' }
+        default { Fail 'ports status | list | audit | baseline | on | off | alert | strict | strictudp on|off | block | public add|remove PORT | allow PORT [PROGRAM] [TCP|UDP] | unblock PORT|all | hits' }
+    }
+}
+
+# ---------------------------------------------------------------- program trust check (signature + folder), port audit
+$script:RiskCache = @{}
+
+function Get-PathRisk([string]$path) {
+    # -> @{ risk = @(...); publisher = '...'; high = $true only when the program is not validly signed }
+    if ($script:RiskCache.ContainsKey($path)) { return $script:RiskCache[$path] }
+    $risk = @(); $pub = ''; $high = $false
+    if ($path -in 'System', 'unknown', '') { $r = @{ risk = @(); publisher = $(if ($path -eq 'System') { 'Windows kernel' } else { '' }); high = $false }; $script:RiskCache[$path] = $r; return $r }
+    $lp = $path.ToLowerInvariant()
+    if ($lp -match '\\program files\\windowsapps\\') {     # Microsoft Store app: the package is signed, not each file
+        $r = @{ risk = @(); publisher = 'Microsoft Store app'; high = $false }; $script:RiskCache[$path] = $r; return $r
+    }
+    if ($lp -match '\\appdata\\local\\temp\\|\\windows\\temp\\|\\downloads\\|\\users\\public\\|\\\$recycle\.bin\\') { $risk += 'runs from a temp/downloads folder' }
+    elseif ($lp -match '\\appdata\\|\\programdata\\') { $risk += 'runs from AppData/ProgramData' }
+    try {
+        $sig = Get-AuthenticodeSignature -FilePath $path -ErrorAction Stop
+        if ($sig.SignerCertificate) { $pub = $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) }
+        if ([string]$sig.Status -ne 'Valid') { $risk += "NOT SIGNED ($($sig.Status))"; $high = $true }
+    } catch { $risk += 'signature could not be read'; $high = $true }
+    $r = @{ risk = $risk; publisher = $pub; high = $high }
+    if ($script:RiskCache.Count -gt 2000) { $script:RiskCache = @{} }
+    $script:RiskCache[$path] = $r
+    $r
+}
+
+function Show-PortAudit($pg) {
+    # every listening port: which program, signed by whom, odd location, in the baseline or not
+    $known = @{}
+    foreach ($k in @($pg.baseline) + @($pg.allow)) { $known[$k] = $true }
+    $rows = foreach ($l in (Get-ExposedListeners | Sort-Object Key -Unique | Sort-Object Proto, Port)) {
+        $r = Get-PathRisk $l.Path
+        $flag = @($r.risk)
+        if (-not $known.ContainsKey($l.Key)) { $flag += 'not in baseline' }
+        [pscustomobject]@{ Proto = $l.Proto; Port = $l.Port; Program = $l.Name; Signer = $(if ($r.publisher) { $r.publisher } else { '-' }); Check = $(if ($flag.Count) { $flag -join '; ' } else { 'ok' }); Path = $l.Path }
+    }
+    $rows | Format-Table Proto, Port, Program, Signer, Check -AutoSize | Out-String -Width 220 | Write-Host
+    $bad = @($rows | Where-Object { $_.Check -match 'NOT SIGNED|temp/downloads|could not be read' })
+    if ($bad.Count) { Say "$($bad.Count) listener(s) need a look:" 'Yellow'; $bad | ForEach-Object { Say "  $($_.Proto) $($_.Port)  $($_.Path)  -> $($_.Check)" 'Yellow' } }
+    else { Say 'audit: every listening program is signed and runs from a normal location' }
+}
+
+# ---------------------------------------------------------------- outbound guard: NEW programs talking to the Internet
+# Learns which programs normally connect out. A program that connects to an Internet address for the first time
+# raises an alert (console, outbound.log, Telegram) with its signer and location. In block mode, a new program that
+# is unsigned also gets an outbound Block rule (group Cerberus-outguard) until
+# you approve it. Only UNSIGNED programs are ever blocked; signed ones (also in Temp/Downloads) are only reported.
+# Updates do not count as new: version numbers in the path are ignored. Nothing is ever killed.
+$GroupOut = 'Cerberus-outguard'
+$OutLog = Join-Path $Dir 'outbound.log'
+$script:OutAlerted = @{}
+
+function Get-OutKey([string]$path) {
+    # program identity that survives updates: version folders (app-1.0.9, 131.0.6778.86, _26.1123.1_) become *
+    $k = $path.ToLowerInvariant()
+    $k = [regex]::Replace($k, '\\(app-)?\d+(\.\d+){1,3}\\', '\*\')
+    [regex]::Replace($k, '_\d+(\.\d+){1,3}_', '_*_')
+}
+function Get-OutRuleName([string]$path) {
+    $sha = [System.Security.Cryptography.SHA1]::Create()
+    $h = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($path.ToLowerInvariant())))) -replace '-', ''
+    "$GroupOut $(Split-Path $path -Leaf) $($h.Substring(0, 8))"
+}
+
+function Get-OutGuard {
+    $o = @{ on = $false; block = $false; known = @(); allow = @(); blocked = @(); learnUntil = [long]0 }
+    if ($Cfg.ContainsKey('outGuard') -and $Cfg.outGuard) {
+        foreach ($k in 'on', 'block') { if ($null -ne $Cfg.outGuard.$k) { $o[$k] = [bool]$Cfg.outGuard.$k } }
+        if ($Cfg.outGuard.blocked) { $o.blocked = @($Cfg.outGuard.blocked | ForEach-Object { [string]$_ }) }
+        foreach ($k in 'known', 'allow') { if ($Cfg.outGuard.$k) { $o[$k] = @($Cfg.outGuard.$k | ForEach-Object { ([string]$_).ToLowerInvariant() }) } }
+        if ($Cfg.outGuard.learnUntil) { $o.learnUntil = [long]$Cfg.outGuard.learnUntil }
+    }
+    $o
+}
+function Save-OutGuard($o) { $Cfg['outGuard'] = $o; Save-Config $Cfg }
+
+function Add-OutKnown([string[]]$paths) {
+    # the watch task adds programs: always on top of the newest config, so CLI changes are never lost
+    $script:Cfg = Get-Config
+    $o = Get-OutGuard
+    $o.known = @(@($o.known) + @($paths | ForEach-Object { Get-OutKey $_ }) | Sort-Object -Unique)
+    Save-OutGuard $o
+}
+
+function Test-PublicRemote([string]$ip) {
+    if ($ip -like '::ffff:*') { $ip = $ip.Substring(7) }
+    if ($ip -match '^(\d{1,3}\.){3}\d{1,3}$') { return [bool](Format-Target $ip) }          # null for private / loopback / link-local
+    $l = $ip.ToLowerInvariant()
+    -not ($l -eq '::' -or $l -eq '::1' -or $l -like 'fe80:*' -or $l -like 'fc*' -or $l -like 'fd*' -or $l -like 'ff*')
+}
+
+function Get-OutboundPrograms {
+    # path -> @{ info; remote } for every program with an outgoing connection to a public address right now
+    $listen = @{}
+    Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | ForEach-Object { $listen["$($_.LocalAddress)|$($_.LocalPort)"] = $true }
+    $out = @{}
+    foreach ($c in @(Get-NetTCPConnection -State Established, SynSent -ErrorAction SilentlyContinue)) {
+        $lp = $c.LocalPort
+        if ($listen.ContainsKey("$($c.LocalAddress)|$lp") -or $listen.ContainsKey("0.0.0.0|$lp") -or $listen.ContainsKey("::|$lp")) { continue }   # inbound
+        $ip = [string]$c.RemoteAddress
+        if (-not (Test-PublicRemote $ip)) { continue }
+        $pi = Get-ProcInfo ([int]$c.OwningProcess)
+        if ($pi.Path -in 'System', 'unknown') { continue }
+        $key = Get-OutKey $pi.Path
+        if (-not $out.ContainsKey($key)) { $out[$key] = @{ info = $pi; remote = "${ip}:$($c.RemotePort)" } }
+    }
+    $out
+}
+
+function Block-OutProgram([string]$path, [switch]$NoSave) {
+    $name = Get-OutRuleName $path                 # one rule per full path (two setup.exe files are two rules)
+    if (-not (Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue)) {
+        New-NetFirewallRule -DisplayName $name -Group $GroupOut -Direction Outbound -Program $path -Action Block -Profile Any -Enabled True `
+            -Description "Cerberus outbound guard $(Get-Date -Format s): new unsigned program $path" | Out-Null
+    }
+    if (-not $NoSave) {                           # remembered, so panic / disable / enable bring the block back
+        $script:Cfg = Get-Config; $o = Get-OutGuard
+        $o.blocked = @(@($o.blocked) + $path | Sort-Object -Unique); Save-OutGuard $o
+    }
+}
+function Restore-OutBlocks {
+    if (-not $Live) { return }
+    foreach ($b in @((Get-OutGuard).blocked)) { if ($b) { try { Block-OutProgram $b -NoSave } catch { } } }
+}
+
+function Check-Outbound {
+    $og = Get-OutGuard
+    if (-not $og.on) { return }
+    $known = @{}
+    foreach ($k in @($og.known) + @($og.allow)) { $known[(Get-OutKey $k)] = $true }
+    $new = @{}
+    $now = Get-OutboundPrograms
+    foreach ($k in @($now.Keys)) {
+        $pth = $now[$k].info.Path
+        $isKnown = $known.ContainsKey($k)
+        # an update path (versions ignored) only counts as the known program when this file is signed too
+        if ($isKnown -and $k -ne $pth.ToLowerInvariant() -and (Get-PathRisk $pth).high -and -not $known.ContainsKey($pth.ToLowerInvariant())) { $isKnown = $false }
+        if (-not $isKnown) { $new[$k] = $now[$k] }
+    }
+    if (-not $new.Count) { return }
+    if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -lt $og.learnUntil) { Add-OutKnown @($new.Values | ForEach-Object { $_.info.Path }); return }   # learning
+    foreach ($k in @($new.Keys)) {
+        if ($script:OutAlerted.ContainsKey($k)) { continue }
+        $script:OutAlerted[$k] = Get-Date
+        $x = $new[$k]; $r = Get-PathRisk $x.info.Path
+        $msg = "NEW program talking to the Internet: $($x.info.Name) -> $($x.remote)  $($x.info.Path)"
+        $msg += $(if ($r.publisher) { "  [signed: $($r.publisher)]" } else { '  [no signature]' })
+        if (@($r.risk).Count) { $msg += "  RISK: $(@($r.risk) -join ', ')" }
+        if ($og.block -and $Live -and $r.high) {
+            try { Block-OutProgram $x.info.Path; $msg += '  -> outbound BLOCKED (approve with: outguard allow "PATH")' } catch { $msg += "  (block failed: $($_.Exception.Message))" }
+        }
+        try { Add-Content -Path $OutLog -Value ("{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg) } catch { }
+        Say $msg $(if ($r.high) { 'Red' } else { 'Yellow' })
+        [void](Send-Telegram "[Cerberus] $msg on $env:COMPUTERNAME")
+    }
+    Add-OutKnown @($new.Values | ForEach-Object { $_.info.Path })   # alert once per program; blocked ones stay blocked until 'outguard allow'
+}
+
+function Invoke-Outguard([string[]]$a) {
+    $sub = if ($a) { $a[0] } else { 'status' }
+    $og = Get-OutGuard
+    switch ($sub) {
+        'status' {
+            $learn = $og.learnUntil - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            Say "outbound guard: $(if ($og.on) { 'ON' } else { 'OFF' }), mode: $(if ($og.block) { 'ALERT + BLOCK risky new programs' } else { 'alert only' }), known programs: $(@($og.known).Count), approved: $(@($og.allow).Count)$(if ($learn -gt 0) { ", learning for $([math]::Ceiling($learn / 60)) more min" })"
+            $rules = @(Get-NetFirewallRule -Group $GroupOut -ErrorAction SilentlyContinue)
+            if ($rules.Count) { Say "blocked by outbound guard: $($rules.Count)"; $rules | ForEach-Object { '  ' + $_.DisplayName } }
+            if (-not $og.on) { Say 'turn it on with: outguard on -Apply   (learns your normal programs for 60 minutes first)' 'Yellow' }
+        }
+        'list' {
+            $now = Get-OutboundPrograms
+            $rows = foreach ($k in @($now.Keys)) {
+                $x = $now[$k]; $r = Get-PathRisk $x.info.Path
+                [pscustomobject]@{ Program = $x.info.Name; Known = $(if (@(@($og.known) + @($og.allow) | ForEach-Object { Get-OutKey $_ }) -contains $k) { 'yes' } else { 'NEW' }); Signer = $(if ($r.publisher) { $r.publisher } else { '-' }); Risk = $(if (@($r.risk).Count) { @($r.risk) -join '; ' } else { 'ok' }); Remote = $x.remote }
+            }
+            $rows | Sort-Object Known, Program | Format-Table -AutoSize | Out-String -Width 220 | Write-Host
+        }
+        { $_ -in 'on', 'learn' } {
+            $mins = 60; if ($a.Count -gt 1) { $m2 = 0; if ([int]::TryParse($a[1], [ref]$m2) -and $m2 -gt 0) { $mins = $m2 } }
+            if (-not (Require-Live)) { Say "[preview] outguard $sub would learn your normal programs for $mins min, then alert on new ones. Add -Apply." 'Yellow'; return }
+            $og.on = $true
+            $og.known = @(@($og.known) + @((Get-OutboundPrograms).Keys) | Sort-Object -Unique)      # keys are already Get-OutKey form
+            $og.learnUntil = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 60 * $mins
+            Save-OutGuard $og; Restart-WatchTask
+            Say "outbound guard: ON. Learning your normal programs for $mins min (open the apps you use), then every NEW program that talks to the Internet is reported."
+        }
+        'off' { if (Require-Live) { $og.on = $false; Save-OutGuard $og; Restart-WatchTask }; Say 'outbound guard: OFF (existing block rules kept; outguard unblock all -Apply removes them)' }
+        'block' { if (Require-Live) { $og.block = $true; Save-OutGuard $og; Restart-WatchTask }; Say 'outbound guard mode: ALERT + BLOCK (new unsigned or temp-folder programs are cut off until you approve them)' }
+        'alert' { if (Require-Live) { $og.block = $false; Save-OutGuard $og; Restart-WatchTask }; Say 'outbound guard mode: alert only' }
+        { $_ -in 'allow', 'unblock' } {
+            if ($a.Count -lt 2) { Fail "usage: outguard $sub `"C:\path\program.exe`"   (or: outguard unblock all)" }
+            $rules = @(Get-NetFirewallRule -Group $GroupOut -ErrorAction SilentlyContinue)
+            if ($a[1] -ne 'all') { $rn = Get-OutRuleName $a[1]; $rules = @($rules | Where-Object { $_.DisplayName -eq $rn }) }
+            if (-not (Require-Live)) { Say "[preview] would $sub $($a[1]) ($($rules.Count) rule(s)). Add -Apply." 'Yellow'; return }
+            $rules | Remove-NetFirewallRule
+            $og.blocked = if ($a[1] -eq 'all') { @() } else { @(@($og.blocked) | Where-Object { $_ -ne $a[1] }) }
+            if ($sub -eq 'allow' -and $a[1] -ne 'all') { $og.allow = @(@($og.allow) + (Get-OutKey $a[1]) | Sort-Object -Unique) }
+            Save-OutGuard $og; Restart-WatchTask
+            Say "$sub $($a[1]): removed $($rules.Count) block rule(s)"
+        }
+        'hits' { if (Test-Path $OutLog) { Get-Content $OutLog -Tail 20 } else { Say '(no new programs seen yet)' } }
+        default { Fail 'outguard status | list | on [MINUTES] | learn [MINUTES] | off | alert | block | allow "PATH" | unblock "PATH"|all | hits' }
     }
 }
 
@@ -2048,9 +2394,10 @@ function Enable-Cerberus {
     Sync-Bans
     Update-Feeds
     Update-Geo
-    if ((Get-StrictPorts).Count) { Update-Strict }
+    if ((Get-StrictPorts).Count + (Get-StrictUdpPorts).Count) { Update-Strict }
     if ($Live -and $Cfg.ContainsKey('disabled') -and $Cfg.disabled) { $Cfg['disabled'] = $false; Save-Config $Cfg }
     if ((Get-DnsCfg).on -and (Test-Path $DnsCache)) { $n = Apply-DnsBlocker; Say "DNS blocker: $n domains blocked" }
+    Restore-OutBlocks
 }
 
 # ---------------------------------------------------------------- blocked-connection counters
@@ -2143,7 +2490,9 @@ function Show-Status {
     Say "Country blocks    : $(if (@($s.countries).Count) { (@($s.countries) | ForEach-Object { $_.ToUpper() }) -join ', ' } else { 'none' })   telegram: $(if ((Get-Telegram) -and (Get-Telegram).enabled -ne $false) { 'ON' } else { 'OFF' })   bait files: $((Get-BaitFiles).Count)"
     Say "Tripwire ports    : $(if ($tw.ports.Count) { $tw.ports -join ', ' } else { 'none (add with: tripwire add 23 2323 3306)' })"
     $pgs = Get-PortGuard; $sp = @(Get-StrictPorts)
-    Say "Strict ports      : $(if ($sp.Count) { $sp -join ', ' } else { 'none (add with: strict add 3389 445)' })   port guard: $(if ($pgs.on) { Get-PortGuardMode $pgs } else { 'OFF' })"
+    $spu = @(Get-StrictUdpPorts); $ogs = Get-OutGuard
+    Say "Strict ports      : $(if ($sp.Count) { $sp -join ', ' } else { 'none (add with: strict add 3389 445)' })$(if ($spu.Count) { '  UDP ' + ($spu -join ', ') })$(if (Test-StrictLanTrusted) { '  (trusted LAN only)' })   port guard: $(if ($pgs.on) { Get-PortGuardMode $pgs } else { 'OFF' })"
+    Say "Outbound guard    : $(if ($ogs.on) { $(if ($ogs.block) { 'ON, blocks risky new programs' } else { 'ON, alert only' }) + ', ' + @($ogs.known).Count + ' known programs' } else { 'OFF (outguard on)' })"
     $dn = Get-DnsCfg; $fl = Get-Flood
     Say "DNS blocker       : $(if ($dn.on) { 'ON' } else { 'OFF (dns on)' })   flood filter: $(if ($fl.on) { $(if ($fl.block) { 'ON, ban' } else { 'ON, alert only' }) } else { 'OFF' }) ($($fl.conn) open / $($fl.syn) half-open per IP)"
     Say "Feed cap          : $($Cfg.maxEntries) entries   jail: $($Cfg.threshold) failed logons / $($Cfg.window)s"
@@ -2254,7 +2603,7 @@ function Show-Menu {
     Show-Banner
     $items = '1 Unban', '2 Ban', '3 Malware Blacklist (update feeds)', '4 Whitelist', '5 Import IP List', '6 Deport IP List',
              '7 Save', '8 Restart Cerberus', '9 Temporarily Disable Cerberus', '10 Update Cerberus', '11 Settings',
-             '12 Debug Options', '13 Stats', '14 Install Cerberus', '15 Uninstall', '16 Tripwire Ports', '17 Country Blocks', '18 Telegram Alerts', '19 Trusted Users', '20 Why is this blocked?', '21 Bait Files', '22 Ransomware Shield', '23 Panic / Safe Mode', '24 Local Dashboard', '25 Strict Ports', '26 Hub (own CrowdSec)', '27 Blacklist', '28 Safe-list', '29 Integrity watch', '30 Self-check (audit)', '31 Port Guard (new open ports)', '32 DNS Blocker (hosts file)', '33 Flood Filter'
+             '12 Debug Options', '13 Stats', '14 Install Cerberus', '15 Uninstall', '16 Tripwire Ports', '17 Country Blocks', '18 Telegram Alerts', '19 Trusted Users', '20 Why is this blocked?', '21 Bait Files', '22 Ransomware Shield', '23 Panic / Safe Mode', '24 Local Dashboard', '25 Strict Ports', '26 Hub (own CrowdSec)', '27 Blacklist', '28 Safe-list', '29 Integrity watch', '30 Self-check (audit)', '31 Port Guard (new open ports)', '32 DNS Blocker (hosts file)', '33 Flood Filter', '34 Outbound Guard (new programs online)', '35 Port Audit (who is listening)'
     while ($true) {
         Write-Host ''
         Show-Status
@@ -2295,6 +2644,8 @@ function Show-Menu {
             '31' { $act = Read-Host 'ports: status / list / baseline / on / off / alert / strict / block / public / allow / unblock / hits [status]'; $more = if ($act -in 'allow', 'unblock') { @(Read-Host 'port (or all)') } elseif ($act -eq 'public') { @((Read-Host 'add|remove PORT') -split '\s+') } else { @() }; Invoke-Ports @(@($(if ($act) { $act } else { 'status' })) + @($more | Where-Object { $_ })) }
             '32' { $act = Read-Host 'dns: status / on / off / update / block / unblock / allow / unallow / test [status]'; $more = if ($act -in 'block', 'unblock', 'allow', 'unallow', 'test') { Read-Host 'domain' } else { '' }; Invoke-Dns @(@($(if ($act) { $act } else { 'status' })) + @($more | Where-Object { $_ })) }
             '33' { $act = Read-Host 'flood: status / on / off / block / alert / set / hits [status]'; $more = if ($act -eq 'set') { @((Read-Host 'conn|syn|total NUMBER') -split '\s+' | Where-Object { $_ }) } else { @() }; Invoke-Flood @(@($(if ($act) { $act } else { 'status' })) + $more) }
+            '34' { $act = Read-Host 'outguard: status / list / on / off / alert / block / allow / unblock / hits [status]'; $more = if ($act -in 'allow', 'unblock') { Read-Host 'program path (or all)' } else { '' }; Invoke-Outguard @(@($(if ($act) { $act } else { 'status' })) + @($more | Where-Object { $_ })) }
+            '35' { Show-PortAudit (Get-PortGuard) }
             '27' { $act = Read-Host 'blacklist: list / add / remove / import / deport [list]'; $more = if ($act -in 'add', 'remove', 'import', 'deport') { Read-Host 'IP, CIDR, file or URL' } else { '' }; Invoke-Blacklist @(@($(if ($act) { $act } else { 'list' })) + @($more | Where-Object { $_ })) }
             '16' { $act = Read-Host 'tripwire: list / add / remove / bantime / hits [list]'; $more = if ($act -in 'add', 'remove', 'bantime') { Read-Host 'ports or length' } else { '' }; Invoke-Tripwire @(@($(if ($act) { $act } else { 'list' })) + @($more -split '\s+' | Where-Object { $_ })) }
             { $_ -in 'e', 'exit', 'q', 'quit' } { return }
@@ -2350,6 +2701,7 @@ function Invoke-Command-Line([string[]]$argv) {
         'strict' { Invoke-Strict $a }
         'ports' { Invoke-Ports $a }
         'dns' { Invoke-Dns $a }
+        'outguard' { Invoke-Outguard $a }
         'flood' { Invoke-Flood $a }
         'portscans' { if (Test-Path $ScanLog) { Get-Content $ScanLog -Tail 20 } else { Say '(no port scans caught yet)' } }
         'webbots' { if (Test-Path $WebLog) { Get-Content $WebLog -Tail 20 } else { Say '(no web bots caught yet)' } }
@@ -2368,7 +2720,7 @@ function Invoke-Command-Line([string[]]$argv) {
             $Cfg.live = ($a[0] -eq 'live'); Save-Config $Cfg; Say "mode: $($a[0].ToUpper())"
         }
         'settings' { if ($a.Count -ge 3 -and $a[0] -eq 'set') { Set-Setting $a[1] $a[2] } else { $Cfg.GetEnumerator() | Where-Object Name -ne 'feeds' | Sort-Object Name | ForEach-Object { "{0,-14} {1}" -f $_.Name, $_.Value } } }
-        'help' { Say "commands: menu status update ban unban list whitelist geo telegram trusted why tripwire bait hub blacklist safelist integrity audit strict ports dns flood shield panic guard confirm dashboard webbots portscans import deport watch install uninstall disable enable restart debug mode settings`nAdd -Apply (or run: mode live) to actually change the firewall." }
+        'help' { Say "commands: menu status update ban unban list whitelist geo telegram trusted why tripwire bait hub blacklist safelist integrity audit strict ports outguard dns flood shield panic guard confirm dashboard webbots portscans import deport watch install uninstall disable enable restart debug mode settings`nAdd -Apply (or run: mode live) to actually change the firewall." }
         default { Fail "unknown command '$cmd'. Try: help" }
     }
 }

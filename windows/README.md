@@ -93,6 +93,27 @@ Your open RDP/SSH sessions are whitelisted automatically when you add. Try  cerb
 Loopback-only listeners and Cerberus's own tripwire ports are ignored; dynamic ports (49152+) are tracked per program. Nothing is killed. panic, disable and uninstall remove the port guard rules too. Menu item 31.
     cerberus ports strict -Apply       new TCP ports open only to your whitelist, LAN and trusted logons (added to strict ports)
     cerberus ports public add 8443 -Apply   ports that only alert, never auto-strict (default 80 443)
+    cerberus ports strictudp on -Apply  strict mode also locks new fixed UDP ports (49152+ and public ports only alert)
+    cerberus ports audit               every listening program: signer, folder, in the baseline or not (menu 35)
+New ports are checked every 5 seconds.
+
+## Strict ports: UDP, IPv6 and trusted-LAN mode
+    cerberus strict udp add 1900 -Apply | udp remove 1900
+    cerberus strict lan on -Apply      only the LAN devices you trust (plus this PC, whitelist, trusted logons) may reach strict ports
+    cerberus strict lan trust 192.168.50.20 -Apply | untrust IP | off
+Strict ports also block Internet IPv6 (2000::/3) except your own network's /64 and open IPv6 RDP/SSH sessions;
+LAN link-local and fd00:: addresses stay allowed (so 'trusted LAN only' applies to IPv4). Trusted mode always keeps
+Tailscale (100.64.0.0/10); trust your router's VPN subnet yourself if you come in over it.
+`strict lan on` arms the 5-minute safety guard: if you lose access, everything is undone by itself; otherwise run  cerberus confirm.
+
+## Outbound guard: new programs talking to the Internet
+    cerberus outguard on -Apply        learn your normal programs for 60 min (open the apps you use), then report new ones
+    cerberus outguard block -Apply     also cut off NEW programs that are not signed (blocks are kept across panic / disable)
+    cerberus outguard list | status | hits | alert | off
+    cerberus outguard allow "C:\path\app.exe" -Apply | unblock "C:\path\app.exe"|all -Apply
+Checked every 10 s. Each alert shows the program, where it connects, its signer and any risk (no signature,
+Temp/Downloads folder, AppData). Signed programs (and Microsoft Store apps) are only reported, never blocked.
+Updates do not count as new programs (version numbers in the path are ignored). Menu 34.
 
 ## DNS blocker (hosts file)
     cerberus dns on -Apply             download ad/tracker/malware/phishing lists and block them for the whole PC

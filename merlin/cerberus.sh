@@ -1,7 +1,7 @@
 #!/bin/sh
 # Cerberus Firewall - ASUS Merlin edition (ipset + iptables). POSIX sh / busybox ash.
 # Skynet-style IP bans and threat feeds + SSH/web-UI login jail + IoT firewall + Telegram alerts.
-VERSION="1.1-merlin"
+VERSION="1.2-merlin"
 BASE="${CERBERUS_DIR:-/jffs/addons/cerberus}"
 SELF="$BASE/cerberus.sh"
 CONF="$BASE/config"
@@ -25,6 +25,10 @@ PERMANENT=1                  # 1 = every automatic ban is permanent (unban/white
 DNS_FORCE=0                  # 1 = redirect all LAN DNS lookups to the router (needs: dns force on)
 PORTWATCH="alert"            # new listening ports / port forwards: alert | strict (also lock them to whitelist) | off
 PORTS_PUBLIC="80,443"        # ports the watcher never locks automatically (they only alert)
+PORTWATCH_UDP=0              # 1 = new UDP port forwards are locked too (needs PORTWATCH=strict)
+STRICT_LAN=0                 # 1 = router SSH / web UI only from trusted LAN devices (strict lan on)
+LAN_ADMIN_PORTS=""           # ports covered by STRICT_LAN (empty = SSH + web UI ports, read from the router)
+UPNP_MODE="all"              # all (IoT devices excluded) | approved (only upnp.txt devices) | off
 [ -r "$CONF" ] && . "$CONF"
 
 say() { printf '%s\n' "$*"; }
@@ -106,6 +110,9 @@ mk_sets() {
   ipset create -exist cf_iot_cloud hash:mac
   ipset create -exist cf_iot_local hash:mac
   ipset create -exist cf_iot_block hash:mac
+  ipset create -exist cf_lan_mac hash:mac
+  ipset create -exist cf_lan_ip hash:net
+  ipset create -exist cf_upnp_mac hash:mac
 }
 
 load_allow() {
@@ -165,7 +172,13 @@ chain_reset() { # table chain
   iptables -t "$1" -F "$2"
 }
 
-build_rules() {
+build_rules() { # one rebuild at a time
+  br_i=0; while ! mkdir /tmp/cerberus.build.lock 2>/dev/null; do      # /tmp: gone after a reboot, never stale
+    br_i=$((br_i + 1)); [ "$br_i" -ge 20 ] && { rmdir /tmp/cerberus.build.lock 2>/dev/null; continue; }; sleep 1
+  done
+  build_rules_run; rmdir /tmp/cerberus.build.lock 2>/dev/null; return 0
+}
+build_rules_run() {
   WAN=$(wan_if)
   # --- bad IPs and banned MACs (raw table: dropped before conntrack, cheap)
   chain_reset raw CERBERUS_IN
@@ -228,6 +241,7 @@ build_rules() {
     -m multiport ! --dports 53,123,443 -j CERBERUS_IOT_DROP
   iptables -D FORWARD -j CERBERUS_IOT 2>/dev/null
   iptables -I FORWARD 1 -j CERBERUS_IOT
+  build_extra
   build_dns_force
 }
 
@@ -241,10 +255,15 @@ remove_rules() {
   iptables -D FORWARD -j CERBERUS_DOT 2>/dev/null; iptables -F CERBERUS_DOT 2>/dev/null; iptables -X CERBERUS_DOT 2>/dev/null
   for c in CERBERUS_IN CERBERUS_OUT CERBERUS_SCAN CERBERUS_BAIT CERBERUS_STRICT; do iptables -t raw -F $c 2>/dev/null; iptables -t raw -X $c 2>/dev/null; done
   for c in CERBERUS_IOT CERBERUS_IOT_DROP; do iptables -F $c 2>/dev/null; iptables -X $c 2>/dev/null; done
+  remove_extra
 }
 
 cmd_init() {  # called by firewall-start after the router rebuilds its firewall
-  mk_sets; load_allow; load_bans; load_blacklist; load_feed_cache; load_geo; load_iot; build_rules
+  if [ -f "$BASE/lan.pending" ]; then        # LAN lock never confirmed: leave it off (never lock you out after a restart)
+    set_conf STRICT_LAN 0; STRICT_LAN=0; rm -f "$BASE/lan.pending" "$BASE/guard.armed"; : > "$BASE/lan.reverted"
+    logger -t cerberus "LAN admin lock was not confirmed: left off" 2>/dev/null
+  fi
+  mk_sets; load_allow; load_bans; load_blacklist; load_feed_cache; load_geo; load_iot; load_trusted; build_rules
 }
 
 # ---------------------------------------------------------------- bans
@@ -392,7 +411,7 @@ cmd_status() {
   say "Bans          : $((bi_ + br_)) active   Whitelist: $(ipset save cf_allow 2>/dev/null | grep -c '^add')   MAC bans: $(ipset save cf_mac 2>/dev/null | grep -c '^add')"
   say "IoT devices   : cloud $(ipset save cf_iot_cloud 2>/dev/null | grep -c '^add'), local-only $(ipset save cf_iot_local 2>/dev/null | grep -c '^add'), quarantined $(ipset save cf_iot_block 2>/dev/null | grep -c '^add')   dropped: $(iot_drops)   new devices: $NEWDEV_MODE"
   say "Countries     : $(ls "$BASE/geo" 2>/dev/null | sed -n 's/\.txt$//p' | tr a-z A-Z | tr '\n' ' ')  | $(cmd_dns status) | $(cmd_lapi status)"
-  st_l=$(strict_list); say "Ports         : strict ${st_l:-none}   open-port watcher: $PORTWATCH"
+  st_l=$(strict_list); st_u=$(strict_udp_list); say "Ports         : strict ${st_l:-none}${st_u:+ udp $st_u}   open-port watcher: $PORTWATCH   LAN admin lock: $([ "$STRICT_LAN" = 1 ] && echo ON || echo off)   UPnP guard: $UPNP_MODE"
   say "Telegram      : $([ -r "$BASE/telegram" ] && echo configured || echo 'not set up')   guard: $([ -f "$BASE/guard.armed" ] && echo ARMED || echo off)"
   say ""
   say "$((fi_ + bi_)) IPs -- $((fr_ + br_)) Ranges Banned || $BLK_IN Inbound -- $BLK_OUT Outbound Connections Blocked!"
@@ -519,6 +538,7 @@ cmd_jail() {
         tg_send "BAN $j_ip ($sc_name, $j_total hits)"
       done
   done < "$BASE/scenarios.conf"
+  lan_alerts
   rm -f "$BASE/jail.chunk"
 }
 # ---------------------------------------------------------------- CrowdSec bouncer: pull decisions from a CrowdSec Local API
@@ -816,9 +836,24 @@ cmd_strict() {
       for sr_p in "$@"; do valid_port "$sr_p" || die "port $sr_p: give numbers 1-65535"; done
       for sr_p in "$@"; do grep -vx "$sr_p" "$STRICTF" > "$STRICTF.tmp" 2>/dev/null; mv "$STRICTF.tmp" "$STRICTF"; done
       build_rules; say "strict ports: $(strict_list)" ;;
-    list|"") say "strict ports: $(strict_list)"; say "(Internet -> these ports: whitelist only, others dropped + banned. LAN unaffected.)"
+    udp)
+      su_a="$1"; [ $# -gt 0 ] && shift
+      case "$su_a" in
+        add) [ $# -gt 0 ] || die "usage: strict udp add PORT.."
+             for su_p in "$@"; do valid_port "$su_p" || die "port $su_p: give numbers 1-65535"; done
+             for su_p in "$@"; do grep -qx "$su_p" "$BASE/strict_udp.txt" 2>/dev/null || echo "$su_p" >> "$BASE/strict_udp.txt"; done
+             build_rules; say "strict UDP ports: $(strict_udp_list)   (new UDP flows from non-whitelisted IPs are dropped; replies to your own traffic pass. Keep WireGuard 51820 out unless every VPN client is whitelisted)" ;;
+        remove) for su_p in "$@"; do valid_port "$su_p" || die "port $su_p: give numbers 1-65535"; done
+             for su_p in "$@"; do grep -vx "$su_p" "$BASE/strict_udp.txt" > "$BASE/su.tmp" 2>/dev/null; mv "$BASE/su.tmp" "$BASE/strict_udp.txt"; done
+             build_rules; say "strict UDP ports: $(strict_udp_list)" ;;
+        auto) case "$1" in on) set_conf PORTWATCH_UDP 1 ;; off) set_conf PORTWATCH_UDP 0 ;; *) die "strict udp auto on|off" ;; esac
+             say "new UDP port forwards are $([ "$1" = on ] && echo 'locked automatically (strict mode)' || echo 'only reported')" ;;
+        *) say "strict UDP ports: $(strict_udp_list)   auto-lock new UDP forwards: $([ "$PORTWATCH_UDP" = 1 ] && echo on || echo off)" ;;
+      esac ;;
+    lan) cmd_lan "$@" ;;
+    list|"") say "strict ports: $(strict_list)   UDP: $(strict_udp_list)"; say "(Internet -> these ports: whitelist only, others dropped + banned. IPv6: dropped. LAN unaffected.)"
              [ -z "$(strict_list)" ] || say "connections dropped so far: $(iptables -t raw -L CERBERUS_STRICT -nvx 2>/dev/null | awk '$3=="DROP"{t+=$1} END{print t+0}')" ;;
-    *) die "strict list | add PORT.. | remove PORT.." ;;
+    *) die "strict list | add PORT.. | remove PORT.. | udp add|remove|auto | lan on|off|list|trust|untrust|ports" ;;
   esac
 }
 
@@ -839,7 +874,11 @@ pw_desc() { # key -> human text
     *) echo "router listener $1" ;;
   esac
 }
-pw_check() { # alert on new listeners / forwards; in strict mode lock new TCP ones to the whitelist
+pw_check() { # one check at a time (tick runs it twice a minute)
+  mkdir "$BASE/pw.lock" 2>/dev/null || { [ -n "$(find "$BASE/pw.lock" -mmin +5 2>/dev/null)" ] && rmdir "$BASE/pw.lock"; return 0; }
+  pw_check_run; rmdir "$BASE/pw.lock" 2>/dev/null; return 0
+}
+pw_check_run() { # alert on new listeners / forwards; in strict mode lock new TCP ones (and UDP forwards if PORTWATCH_UDP=1)
   [ "$PORTWATCH" = off ] && return 0
   pw_now > "$BASE/ports.now" 2>/dev/null
   [ -s "$BASE/ports.base" ] || { cp "$BASE/ports.now" "$BASE/ports.base"; rm -f "$BASE/ports.now"; return 0; }   # first run = baseline
@@ -855,6 +894,11 @@ pw_check() { # alert on new listeners / forwards; in strict mode lock new TCP on
         if grep -qx "$pw_p" "$STRICTF" 2>/dev/null; then pw_act="already strict"
         elif ( strict_add "$pw_p" ) >/dev/null 2>&1; then strict_add "$pw_p"; pw_rebuild=1; pw_act="locked to whitelist"
         else pw_act="NOT locked (strict list full)"; fi
+      fi ;;
+    fwd/udp/*)
+      if [ "$PORTWATCH" = strict ] && [ "$PORTWATCH_UDP" = 1 ] && valid_port "$pw_p" && ! echo ",$PORTS_PUBLIC," | grep -q ",$pw_p,"; then
+        grep -qx "$pw_p" "$BASE/strict_udp.txt" 2>/dev/null || { echo "$pw_p" >> "$BASE/strict_udp.txt"; pw_rebuild=1; }
+        pw_act="locked to whitelist (UDP)"
       fi ;;
     esac
     say "NEW open port: $(pw_desc "$pw_k") -> $pw_act"
@@ -876,7 +920,8 @@ cmd_ports() {
         grep -qx "${pl_k##*/}" "$STRICTF" 2>/dev/null && case "$pl_k" in tcp/*|fwd/tcp/*|upnp/tcp/*) pl_t="$pl_t, strict" ;; esac
         printf '  %-18s %s\n' "$pl_k" "$pl_t"
       done ;;
-    check) pw_check ;;
+    check) [ -d "$BASE/pw.lock" ] && say "a check is already running; try again in a few seconds"; pw_check ;;
+    audit) cmd_ports_audit ;;
     baseline) pw_now > "$BASE/ports.base"; say "baseline: $(nlines "$BASE/ports.base") listeners/forwards accepted as known" ;;
     accept)
       [ $# -gt 0 ] || die "usage: ports accept PORT.."
@@ -902,8 +947,212 @@ $pp_p"
       done
       PORTS_PUBLIC=$(echo "$pp_l" | grep -E '^[0-9]+$' | sort -n -u | tr '\n' ',' | sed 's/,$//')
       set_conf PORTS_PUBLIC "$PORTS_PUBLIC"; say "public ports (alert only): ${PORTS_PUBLIC:-none}" ;;
-    *) die "ports list | check | baseline | accept PORT.. | mode alert|strict|off | public add|remove PORT.." ;;
+    *) die "ports list | check | audit | baseline | accept PORT.. | mode alert|strict|off | public add|remove PORT.." ;;
   esac
+}
+
+# ---------------------------------------------------------------- LAN admin lock, UPnP guard, UDP + IPv6 strict
+# lan.txt  : trusted LAN devices (MAC or IP per line) that may use the router admin ports when STRICT_LAN=1
+# upnp.txt : devices (MAC per line) that may ask the router for port forwards when UPNP_MODE=approved
+admin_ports() { # SSH + web UI ports of the router (LAN_ADMIN_PORTS overrides)
+  if [ -n "$LAN_ADMIN_PORTS" ]; then echo "$LAN_ADMIN_PORTS"; return; fi
+  for ap_p in "$(nvram get sshd_port 2>/dev/null)" "$(nvram get http_lanport 2>/dev/null)" "$(nvram get https_lanport 2>/dev/null)"; do
+    valid_port "$ap_p" && echo "$ap_p"
+  done | sort -n -u | tr '\n' ',' | sed 's/,$//'
+}
+strict_udp_list() { [ -r "$BASE/strict_udp.txt" ] && grep -E '^[0-9]+$' "$BASE/strict_udp.txt" | sort -n -u | tr '\n' ',' | sed 's/,$//'; }
+load_trusted() { # lan.txt -> cf_lan_mac / cf_lan_ip, upnp.txt -> cf_upnp_mac
+  ipset flush cf_lan_mac 2>/dev/null; ipset flush cf_lan_ip 2>/dev/null; ipset flush cf_upnp_mac 2>/dev/null
+  [ -r "$BASE/lan.txt" ] && while read -r lt_x _; do
+    if valid_mac "$lt_x"; then ipset add -exist cf_lan_mac "$(lower "$lt_x")"; elif valid_target "$lt_x"; then ipset add -exist cf_lan_ip "$lt_x"; fi
+  done < "$BASE/lan.txt"
+  [ -r "$BASE/upnp.txt" ] && while read -r lt_x _; do valid_mac "$lt_x" && ipset add -exist cf_upnp_mac "$(lower "$lt_x")"; done < "$BASE/upnp.txt"
+  return 0
+}
+upnp_http_port() { netstat -lntp 2>/dev/null | awk '/miniupnpd/ { p = $4; sub(/.*:/, "", p); print p; exit }'; }
+upnp_refresh() { # miniupnpd picks a new control port when it restarts: keep the guard on it
+  ur_p=$(upnp_http_port); valid_port "$ur_p" || return 0
+  iptables -S CERBERUS_LAN_IN 2>/dev/null | grep -- '-p tcp' | grep -- '-j CERBERUS_UPNP' | grep -v -- "--dport $ur_p " | sed 's/^-A /-D /' |
+    while read -r ur_r; do eval "iptables $ur_r" 2>/dev/null; done              # old control ports
+  iptables -C CERBERUS_LAN_IN -p tcp --dport "$ur_p" -j CERBERUS_UPNP 2>/dev/null || iptables -A CERBERUS_LAN_IN -p tcp --dport "$ur_p" -j CERBERUS_UPNP
+}
+
+build_extra() { # called from build_rules
+  WAN=${WAN:-$(wan_if)}
+  # --- UDP strict ports: NEW flows only (replies to your own traffic pass), logged but never banned
+  iptables -t mangle -D PREROUTING -i "$WAN" -j CERBERUS_STRICTU 2>/dev/null
+  chain_reset mangle CERBERUS_STRICTU
+  if [ -n "$(strict_udp_list)" ]; then
+    iptables -t mangle -A CERBERUS_STRICTU -m set --match-set cf_allow src -j RETURN
+    for su_chunk in $(port_chunks "$(strict_udp_list)"); do
+      iptables -t mangle -A CERBERUS_STRICTU -p udp -m conntrack --ctstate NEW -m multiport --dports "$su_chunk" \
+        -m limit --limit 10/min --limit-burst 5 -j LOG --log-prefix "CERBERUS-UDPLOCK "
+      iptables -t mangle -A CERBERUS_STRICTU -p udp -m conntrack --ctstate NEW -m multiport --dports "$su_chunk" -j DROP
+    done
+    iptables -t mangle -I PREROUTING 1 -i "$WAN" -j CERBERUS_STRICTU
+  fi
+  # --- IPv6 twin of the strict ports (no IPv6 whitelist on the router: every Internet source is dropped)
+  if command -v ip6tables >/dev/null 2>&1; then
+    ip6tables -t mangle -D PREROUTING -i "$WAN" -j CERBERUS_STRICT6 2>/dev/null
+    ip6tables -t mangle -N CERBERUS_STRICT6 2>/dev/null; ip6tables -t mangle -F CERBERUS_STRICT6 2>/dev/null
+    s6_rules=0
+    for s6_chunk in $(port_chunks "$(strict_list)"); do
+      ip6tables -t mangle -A CERBERUS_STRICT6 -p tcp -m conntrack --ctstate NEW -m multiport --dports "$s6_chunk" -j DROP 2>/dev/null && s6_rules=1
+    done
+    for s6_chunk in $(port_chunks "$(strict_udp_list)"); do
+      ip6tables -t mangle -A CERBERUS_STRICT6 -p udp -m conntrack --ctstate NEW -m multiport --dports "$s6_chunk" -j DROP 2>/dev/null && s6_rules=1
+    done
+    [ "$s6_rules" = 1 ] && ip6tables -t mangle -I PREROUTING 1 -i "$WAN" -j CERBERUS_STRICT6 2>/dev/null
+  fi
+  # --- LAN admin lock: router SSH / web UI only from trusted LAN devices (STRICT_LAN=1)
+  iptables -D INPUT -i 'br+' -j CERBERUS_LAN_IN 2>/dev/null
+  chain_reset filter CERBERUS_LAN_IN; chain_reset filter CERBERUS_LAN
+  # IPv6 LAN lock: always remove every old jump first (lock off, or admin ports changed)
+  ip6tables -S INPUT 2>/dev/null | grep -- '-j CERBERUS_LAN6' | sed 's/^-A /-D /' | while read -r rx_r; do eval "ip6tables $rx_r" 2>/dev/null; done
+  ip6tables -F CERBERUS_LAN6 2>/dev/null
+  if [ "$STRICT_LAN" = 1 ] && [ -n "$(admin_ports)" ]; then
+    iptables -A CERBERUS_LAN -m set --match-set cf_lan_mac src -j RETURN
+    iptables -A CERBERUS_LAN -m set --match-set cf_lan_ip src -j RETURN
+    iptables -A CERBERUS_LAN -m limit --limit 10/min --limit-burst 5 -j LOG --log-prefix "CERBERUS-LAN "
+    iptables -A CERBERUS_LAN -j DROP
+    iptables -A CERBERUS_LAN_IN -p tcp --syn -m multiport --dports "$(admin_ports)" -j CERBERUS_LAN
+    if command -v ip6tables >/dev/null 2>&1; then          # same lock over IPv6 (link-local / ULA): trusted MACs only
+      ip6tables -N CERBERUS_LAN6 2>/dev/null; ip6tables -F CERBERUS_LAN6 2>/dev/null
+      if ip6tables -A CERBERUS_LAN6 -m set --match-set cf_lan_mac src -j RETURN 2>/dev/null; then   # no trusted-MAC rule = no DROP
+        ip6tables -A CERBERUS_LAN6 -j DROP 2>/dev/null
+        ip6tables -I INPUT 1 -i 'br+' -p tcp --syn -m multiport --dports "$(admin_ports)" -j CERBERUS_LAN6 2>/dev/null
+      fi
+    fi
+  fi
+  # --- UPnP guard: who may ask the router for port forwards (SSDP 1900, NAT-PMP/PCP 5351, miniupnpd HTTP)
+  chain_reset filter CERBERUS_UPNP
+  case "$UPNP_MODE" in
+    approved|off)
+      [ "$UPNP_MODE" = approved ] && iptables -A CERBERUS_UPNP -m set --match-set cf_upnp_mac src -j RETURN
+      iptables -A CERBERUS_UPNP -m limit --limit 10/min --limit-burst 5 -j LOG --log-prefix "CERBERUS-UPNP "
+      iptables -A CERBERUS_UPNP -j DROP ;;
+    *)  # all: every device may use UPnP, except IoT devices (they never need port forwards)
+      for up_s in cf_iot_cloud cf_iot_local cf_iot_block; do iptables -A CERBERUS_UPNP -m set --match-set "$up_s" src -j DROP; done ;;
+  esac
+  iptables -A CERBERUS_LAN_IN -p udp -m multiport --dports 1900,5351 -j CERBERUS_UPNP
+  up_p=$(upnp_http_port); valid_port "$up_p" && iptables -A CERBERUS_LAN_IN -p tcp --dport "$up_p" -j CERBERUS_UPNP
+  iptables -I INPUT 1 -i 'br+' -j CERBERUS_LAN_IN
+}
+remove_extra() {
+  WAN=${WAN:-$(wan_if)}
+  ip6tables -t mangle -D PREROUTING -i "$WAN" -j CERBERUS_STRICT6 2>/dev/null
+  ip6tables -t mangle -F CERBERUS_STRICT6 2>/dev/null; ip6tables -t mangle -X CERBERUS_STRICT6 2>/dev/null
+  ip6tables -S INPUT 2>/dev/null | grep -- '-j CERBERUS_LAN6' | sed 's/^-A /-D /' | while read -r rx_r; do eval "ip6tables $rx_r" 2>/dev/null; done
+  ip6tables -F CERBERUS_LAN6 2>/dev/null; ip6tables -X CERBERUS_LAN6 2>/dev/null
+  iptables -t mangle -D PREROUTING -i "$WAN" -j CERBERUS_STRICTU 2>/dev/null
+  iptables -t mangle -F CERBERUS_STRICTU 2>/dev/null; iptables -t mangle -X CERBERUS_STRICTU 2>/dev/null
+  iptables -D INPUT -i 'br+' -j CERBERUS_LAN_IN 2>/dev/null
+  for c in CERBERUS_LAN_IN CERBERUS_LAN CERBERUS_UPNP; do iptables -F $c 2>/dev/null; iptables -X $c 2>/dev/null; done
+}
+
+upnp_prune() { # UPNP_MODE approved/off: remove forwards that unapproved devices already made
+  case "$UPNP_MODE" in approved|off) ;; *) return 0 ;; esac
+  iptables -C INPUT -i 'br+' -j CERBERUS_LAN_IN 2>/dev/null || return 0      # panic / rollback: hands off
+  upnp_refresh
+  iptables -t nat -S VUPNP 2>/dev/null | grep '^-A VUPNP ' | grep -- '-j DNAT' | while read -r up_rule; do
+    up_ip=$(echo "$up_rule" | grep -oE -- '--to-destination [0-9.]+' | awk '{print $2}')
+    [ -n "$up_ip" ] || continue
+    up_mac=$(mac_of_ip "$up_ip")
+    if [ "$UPNP_MODE" = approved ]; then
+      [ -n "$up_mac" ] || continue                     # device asleep / unknown right now: never remove on a guess
+      awk -v m="$up_mac" 'tolower($1)==m{f=1} END{exit !f}' "$BASE/upnp.txt" 2>/dev/null && continue
+    fi
+    eval "iptables -t nat $(echo "$up_rule" | sed 's/^-A /-D /')" 2>/dev/null || continue
+    up_pt=$(echo "$up_rule" | grep -oE -- '--dport [0-9]+' | awk '{print $2}')
+    say "UPnP: removed port forward $up_pt -> $up_ip ($(name_of_mac "$up_mac")) (device not approved)"
+    tg_send "UPnP: removed port forward $up_pt -> $up_ip $(name_of_mac "$up_mac") (not approved for UPnP)"
+  done
+  return 0
+}
+
+lan_alerts() { # new CERBERUS-LAN / CERBERUS-UPNP lines in the current jail chunk -> one Telegram line per device
+  [ -s "$BASE/jail.chunk" ] || return 0
+  grep -E "CERBERUS-(LAN|UPNP) " "$BASE/jail.chunk" 2>/dev/null | awk '{ t = ($0 ~ /CERBERUS-LAN /) ? "LAN" : "UPNP"
+      if (match($0, /SRC=[0-9.]+/)) print t, substr($0, RSTART + 4, RLENGTH - 4) }' | sort -u | head -n 5 | while read -r la_t la_ip; do
+    la_m=$(mac_of_ip "$la_ip"); la_n=$(name_of_mac "$la_m")
+    if [ "$la_t" = LAN ]; then tg_send "LAN device $la_ip $la_m ${la_n:--} tried the router admin ports (blocked: not a trusted device)"
+    else tg_send "LAN device $la_ip $la_m ${la_n:--} asked for a UPnP port forward (blocked: not approved)"; fi
+  done
+}
+
+cmd_lan() { # strict lan on|off|list|trust X|untrust X|ports P,P
+  sub="$1"; [ $# -gt 0 ] && shift
+  case "$sub" in
+    trust|untrust)
+      [ -n "$1" ] || die "usage: strict lan $sub <mac|ip|hostname>"
+      lt_m=$(iot_resolve "$1"); [ -n "$lt_m" ] || { valid_target "$1" && lt_m="$1"; }
+      [ -n "$lt_m" ] || die "could not find '$1' (is it connected? try: iot discover)"
+      if [ "$sub" = trust ]; then awk -v x="$(lower "$lt_m")" 'tolower($1)==x{f=1} END{exit !f}' "$BASE/lan.txt" 2>/dev/null || echo "$lt_m $(name_of_mac "$lt_m")" >> "$BASE/lan.txt"; say "trusted: $lt_m $(name_of_mac "$lt_m")"
+      else awk -v x="$(lower "$lt_m")" 'tolower($1) != x' "$BASE/lan.txt" > "$BASE/lan.tmp" 2>/dev/null; mv "$BASE/lan.tmp" "$BASE/lan.txt"; say "removed: $lt_m"; fi
+      load_trusted ;;
+    on)
+      need_root
+      me_ip=$(echo "$SSH_CLIENT" | awk '{print $1}'); me_m=""
+      [ -n "$me_ip" ] && is_private "$me_ip" && me_m=$(mac_of_ip "$me_ip")
+      if valid_mac "$me_m"; then awk -v x="$me_m" 'tolower($1)==x{f=1} END{exit !f}' "$BASE/lan.txt" 2>/dev/null || echo "$me_m $(name_of_mac "$me_m") (added automatically: you)" >> "$BASE/lan.txt"; say "trusted this device automatically: $me_ip $me_m"; fi
+      [ -s "$BASE/lan.txt" ] || die "no trusted device yet: run  strict lan trust <your PC's mac|ip|hostname>  first (or run this over SSH from your PC)"
+      rm -f "$BASE/lan.reverted"; : > "$BASE/lan.pending"; set_conf STRICT_LAN 1; STRICT_LAN=1; load_trusted; build_rules; cmd_guard 5
+      say "LAN admin lock ON: router ports $(admin_ports) only from: $(awk '{print $1}' "$BASE/lan.txt" | tr '\n' ' ')"
+      say "Open the router web UI from your PC now. If it works, run: cerberus confirm" ;;
+    off) set_conf STRICT_LAN 0; STRICT_LAN=0; build_rules; say "LAN admin lock OFF: every LAN device can reach the router admin ports again" ;;
+    ports) echo "$1" | grep -Eq '^[0-9]+(,[0-9]+)*$' || die "usage: strict lan ports 56777,8443   (empty = SSH + web UI automatically)"
+           set_conf LAN_ADMIN_PORTS "$1"; LAN_ADMIN_PORTS="$1"; build_rules; say "LAN admin ports: $1" ;;
+    list|"") say "LAN admin lock: $([ "$STRICT_LAN" = 1 ] && echo ON || echo OFF)   admin ports: $(admin_ports)"
+             say "trusted devices:"; cat "$BASE/lan.txt" 2>/dev/null || say "  (none)" ;;
+    *) die "strict lan on|off|list|trust X|untrust X|ports P,P" ;;
+  esac
+}
+
+cmd_upnp() {
+  sub="$1"; [ $# -gt 0 ] && shift
+  case "$sub" in
+    mode)
+      case "$1" in all|approved|off) ;; *) die "upnp mode all|approved|off" ;; esac
+      set_conf UPNP_MODE "$1"; UPNP_MODE="$1"; load_trusted; build_rules; upnp_prune
+      case "$1" in
+        approved) say "UPnP: only approved devices may open port forwards ($(nlines "$BASE/upnp.txt") approved). Approve one: upnp approve <mac|ip|host>" ;;
+        off) say "UPnP: no device may open port forwards (also turn UPnP off in the router GUI: WAN > Internet Connection)" ;;
+        *) say "UPnP: every device except IoT devices may open port forwards" ;;
+      esac ;;
+    approve|remove)
+      [ -n "$1" ] || die "usage: upnp $sub <mac|ip|hostname>"
+      ua_m=$(iot_resolve "$1"); valid_mac "$ua_m" || die "could not find a MAC for '$1'"
+      if [ "$sub" = approve ]; then awk -v x="$ua_m" 'tolower($1)==x{f=1} END{exit !f}' "$BASE/upnp.txt" 2>/dev/null || echo "$ua_m $(name_of_mac "$ua_m")" >> "$BASE/upnp.txt"; say "UPnP approved: $ua_m $(name_of_mac "$ua_m")"
+      else awk -v x="$ua_m" 'tolower($1) != x' "$BASE/upnp.txt" > "$BASE/upnp.tmp" 2>/dev/null; mv "$BASE/upnp.tmp" "$BASE/upnp.txt"; say "UPnP approval removed: $ua_m"; upnp_prune; fi
+      load_trusted ;;
+    list|status|"")
+      say "UPnP guard: $UPNP_MODE   (router UPnP: $([ "$(nvram get wan0_upnp_enable 2>/dev/null)" = 1 ] && echo on || echo off))"
+      say "approved devices:"; cat "$BASE/upnp.txt" 2>/dev/null || say "  (none)"
+      say "current UPnP port forwards:"
+      iptables -t nat -S VUPNP 2>/dev/null | grep -- '-j DNAT' | awk '{ pr = ""; pt = ""; to = ""; for (i = 1; i <= NF; i++) { if ($i == "-p") pr = $(i+1); if ($i == "--dport") pt = $(i+1); if ($i == "--to-destination") to = $(i+1) } print "  " pr "/" pt " -> " to }' ;;
+    *) die "upnp status | mode all|approved|off | approve <mac|ip|host> | remove <mac|ip|host>" ;;
+  esac
+}
+
+cmd_ports_audit() { # every router listener: which program, where it runs from, anything odd
+  say "router listeners (program and where it runs from):"
+  netstat -lntup 2>/dev/null | awk '$1 ~ /^(tcp|udp)/ { a = $4; p = a; sub(/.*:/, "", p); h = a; sub(/:[^:]*$/, "", h)
+      if (h ~ /^127\./ || h == "::1") next; pp = $NF; if (pp !~ /^[0-9]+\//) pp = $(NF); print $1, p, pp }' | sort -u |
+  while read -r au_pr au_p au_pp; do
+    au_pid=${au_pp%%/*}; au_nm=${au_pp#*/}; au_exe=""
+    echo "$au_pid" | grep -Eq '^[0-9]+$' && au_exe=$(readlink "/proc/$au_pid/exe" 2>/dev/null)
+    au_f="ok"
+    case "$au_exe" in
+      "") au_f="?" ;;
+      *" (deleted)") au_f="SUSPICIOUS: program file was deleted while running" ;;
+      /tmp/*|/var/*|/jffs/*|/opt/*|/mnt/*|/dev/*|/root/*) au_f="CHECK: runs from a writable folder" ;;
+    esac
+    [ "$au_p" = 53282 ] && au_f="SUSPICIOUS: known ASUS backdoor port"
+    grep -qx "$au_pr/$au_p" "$BASE/ports.base" 2>/dev/null || case "$au_pr" in tcp) au_f="$au_f, not in baseline" ;; esac
+    printf '  %-4s %-6s %-14s %-28s %s\n' "$au_pr" "$au_p" "$au_nm" "${au_exe:--}" "$au_f"
+  done
+  say "router SSH: $([ "$(nvram get sshd_enable 2>/dev/null)" = 1 ] && echo 'LAN + WAN (Internet!)' || echo 'LAN only or off')   port $(nvram get sshd_port 2>/dev/null)"
+  say "authorized SSH keys: $(nvram get sshd_authkeys 2>/dev/null | grep -oE 'ssh-[a-z0-9]+|ecdsa-[a-z0-9-]+' | wc -l)   web UI from WAN: $([ "$(nvram get misc_http_x 2>/dev/null)" = 1 ] && echo 'ON (Internet!)' || echo off)"
 }
 
 # ---------------------------------------------------------------- safety: panic and guard
@@ -911,10 +1160,26 @@ cmd_panic() { remove_rules; rm -f "$BASE/guard.armed"; say "PANIC: all Cerberus 
 cmd_guard() {
   m="${1:-5}"; echo "$m" | grep -Eq '^[0-9]+$' || die "minutes please"
   : > "$BASE/guard.armed"
-  ( sleep $((m * 60)); [ -f "$BASE/guard.armed" ] && { rm -f "$BASE/guard.armed"; remove_rules; } ) >/dev/null 2>&1 &
+  # nohup: the timer must survive closing or reconnecting the SSH session you are testing with
+  if command -v nohup >/dev/null 2>&1; then
+    nohup sh -c "sleep $((m * 60)); [ -f '$BASE/guard.armed' ] && sh '$SELF' rollback" >/dev/null 2>&1 &
+  else
+    ( trap '' HUP; sleep $((m * 60)); [ -f "$BASE/guard.armed" ] && sh "$SELF" rollback ) >/dev/null 2>&1 &
+  fi
   say "SAFETY NET ARMED: if you do not run 'cerberus confirm' within $m min, every Cerberus rule is removed (a reboot re-applies them)."
 }
-cmd_confirm() { rm -f "$BASE/guard.armed"; say "guard cancelled: your changes stay"; }
+cmd_rollback() { # guard timer ran out: unconfirmed LAN lock off for good, all rules out
+  rm -f "$BASE/guard.armed"
+  [ -f "$BASE/lan.pending" ] && { set_conf STRICT_LAN 0; STRICT_LAN=0; rm -f "$BASE/lan.pending"; }
+  remove_rules; logger -t cerberus "guard: not confirmed in time, rules removed" 2>/dev/null; tg_send "guard: not confirmed in time, all Cerberus rules removed (run: cerberus init)"
+}
+cmd_confirm() {
+  if [ -f "$BASE/lan.pending" ] || [ -f "$BASE/guard.armed" ]; then say "guard cancelled: your changes stay"
+  else say "nothing to confirm (no guard armed)"; fi
+  rm -f "$BASE/guard.armed" "$BASE/lan.pending"
+  [ -f "$BASE/lan.reverted" ] && say "note: the LAN admin lock is OFF (a firewall restart during the guard window turned it off). Turn it on again: cerberus strict lan on"
+  rm -f "$BASE/lan.reverted"
+}
 
 # ---------------------------------------------------------------- install
 ensure_hook() { # file line
@@ -952,12 +1217,13 @@ cmd_uninstall() {
   remove_rules; cru d CerberusTick 2>/dev/null; cru d CerberusUpdate 2>/dev/null
   for f in /jffs/scripts/firewall-start /jffs/scripts/services-start; do [ -f "$f" ] && sed -i '/# Cerberus$/d' "$f"; done
   rm -f /opt/bin/cerberus; sed -i '/alias cerberus=/d' /jffs/configs/profile.add 2>/dev/null
-  for s in cf_allow cf_block cf_feed cf_geo cf_mac cf_iot_cloud cf_iot_local cf_iot_block; do ipset destroy $s 2>/dev/null; done
+  for s in cf_allow cf_block cf_feed cf_geo cf_mac cf_iot_cloud cf_iot_local cf_iot_block cf_lan_mac cf_lan_ip cf_upnp_mac; do ipset destroy $s 2>/dev/null; done
   say "uninstalled. Your files stay in $BASE (delete the folder to remove them)."
 }
 
 cmd_tick() {
-  cmd_jail; cmd_newdevices; pw_check; count_update; ( cmd_lapi sync ) >/dev/null 2>&1
+  cmd_jail; cmd_newdevices; pw_check; upnp_prune; count_update; ( cmd_lapi sync ) >/dev/null 2>&1
+  ( sleep 30; pw_check ) >/dev/null 2>&1 &         # second port check half a minute later: new ports are caught within ~1 min
   [ $(( $(date +%M) % 5 )) -eq 0 ] && ( cmd_integrity check ) >/dev/null 2>&1
   return 0
 }
@@ -979,7 +1245,9 @@ cmd_menu() {
 [17] --> DNS sinkhole            [18] --> CrowdSec connection
 [19] --> Why is this blocked?    [20] --> Router self-check
 [21] --> Decisions (bans)        [22] --> Strict ports
-[23] --> Open-port watcher       [e]  --> Exit
+[23] --> Open-port watcher       [24] --> LAN admin lock
+[25] --> UPnP guard              [26] --> Port audit
+[e]  --> Exit
 EOF
     printf 'Option: '; read -r c
     case "$c" in
@@ -1005,6 +1273,9 @@ EOF
       21) cmd_decisions list ;;
       22) printf 'strict list/add/remove: '; read -r a; case "$a" in add|remove) printf 'ports (22 8443): '; read -r b; cmd_strict "$a" $b ;; *) cmd_strict list ;; esac ;;
       23) printf 'ports list/check/baseline/accept/mode/public: '; read -r a; case "$a" in accept|mode|public) printf 'arguments (8080 | strict | add 8443): '; read -r b; cmd_ports "$a" $b ;; *) cmd_ports "${a:-list}" ;; esac ;;
+      24) printf 'strict lan list/on/off/trust/untrust: '; read -r a; case "$a" in trust|untrust) printf 'mac/ip/hostname: '; read -r b; cmd_lan "$a" "$b" ;; *) cmd_lan "${a:-list}" ;; esac ;;
+      25) printf 'upnp status/mode/approve/remove: '; read -r a; case "$a" in mode|approve|remove) printf 'value (approved | mac/ip/host): '; read -r b; cmd_upnp "$a" "$b" ;; *) cmd_upnp status ;; esac ;;
+      26) cmd_ports_audit ;;
       e|q|exit) return ;;
     esac
   done
@@ -1018,7 +1289,8 @@ cerberus [menu]                 status | update | init | tick | jail
   geo add|remove|list|update cc.. | dns on yes|off|update|block|allow|test|force | lapi set URL KEY|sync|status | scenarios list|add|remove
   hub set URL KEY (= lapi: your own CrowdSec hub: reports your bans, pulls everyone's) | blacklist add|remove|list|import|deport
   safelist [update|list] (never-ban DNS/CDN/Stripe/hub) | integrity [check|accept] (alert if scripts, configs, SSH keys or settings change)
-  strict add|remove|list PORT.. (Internet -> port: whitelist only) | ports [list|check|baseline|accept PORT|mode alert|strict|off|public add|remove PORT]
+  strict add|remove|list PORT.. (Internet -> port: whitelist only) | strict udp add|remove|auto on|off | strict lan on|off|trust X|untrust X|ports P,P
+  ports [list|check|audit|baseline|accept PORT|mode alert|strict|off|public add|remove PORT] | upnp status|mode all|approved|off|approve X|remove X
   why IP | decisions [list|add|delete] | audit | telegram setup|test|on|off|forget | panic | guard [minutes] | confirm | install yes | uninstall yes
 IoT modes:  cloud = Internet only on safe ports, never to bad IPs, no new routed connections into your LAN
             local = no Internet at all   block = quarantined
@@ -1030,7 +1302,7 @@ cmd="${1:-menu}"; [ $# -gt 0 ] && shift
 case "$cmd" in
   menu) cmd_menu ;; status|stats) cmd_status ;; init|restart) cmd_init ;; update) cmd_update ;; tick) cmd_tick ;; jail) cmd_jail ;;
   geo) cmd_geo "$@" ;; scenarios) cmd_scenarios "$@" ;; lapi|crowdsec) cmd_lapi "$@" ;; dns) cmd_dns "$@" ;; why) cmd_why "$@" ;; decisions) cmd_decisions "$@" ;; audit) cmd_audit ;;
-  strict) cmd_strict "$@" ;; ports) cmd_ports "$@" ;;
+  strict) cmd_strict "$@" ;; ports) cmd_ports "$@" ;; upnp) cmd_upnp "$@" ;; rollback) cmd_rollback ;;
   blacklist) cmd_blacklist "$@" ;; hub) cmd_lapi "$@" ;; safelist) cmd_safelist "$@" ;; integrity) cmd_integrity "$@" ;;
   ban) cmd_ban "$@" ;; unban) cmd_unban "$@" ;; whitelist) cmd_whitelist "$@" ;; mac) cmd_mac "$@" ;;
   iot) cmd_iot "$@" ;; telegram) cmd_telegram "$@" ;; panic) cmd_panic ;; guard) cmd_guard "$@" ;; confirm) cmd_confirm ;;

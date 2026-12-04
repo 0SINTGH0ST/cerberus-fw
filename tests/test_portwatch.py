@@ -43,7 +43,7 @@ class Fake(backend.Runner):
 
     def probe(self, *cmd):
         out = self.ss if cmd[:2] == ("ss", "-Hltunp") else ""
-        return subprocess.CompletedProcess(cmd, 1 if cmd[0] == "iptables" else 0, out, "")
+        return subprocess.CompletedProcess(cmd, 1 if cmd[0] in ("iptables", "ip6tables") else 0, out, "")
 
 
 def cfg_in(tmp):
@@ -134,6 +134,15 @@ class TestSafetyFixes(unittest.TestCase):
             self.assertEqual(backend.sshd_ports(r), [22, 56777])
             self.assertEqual(backend.ssh_peers(r), ["203.0.113.7"])
         self.assertIn("sport = :56777", " ".join(r.calls[-1]))
+
+    def test_strict_rules_have_an_ipv6_twin(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(backend, "IS_PF", False):
+            cfg, r = cfg_in(tmp), Fake(ss="")
+            State(cfg["state_file"]).update(lambda d: d.setdefault("strict", {}).__setitem__("ports", [22]))
+            strict.apply(r, cfg)
+            v6 = [c for c in r.calls if c[0] == "ip6tables" and strict.CHAIN in c]
+            self.assertTrue(any("cf_allow6" in c for c in v6), v6)
+            self.assertTrue(any(c[1:3] == ("-I", "INPUT") for c in v6))
 
     def test_pf_ruleset_has_no_glued_rules(self):
         for line in pf.ruleset().splitlines():

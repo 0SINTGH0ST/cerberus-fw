@@ -54,23 +54,24 @@ def remove(cfg, runner, ports):
         lambda d: d.setdefault("strict", {}).__setitem__("ports", [p for p in d["strict"].get("ports", []) if p not in gone]))
 
 
-def rules(ports):
+def rules(ports, allow_set=None):
     ps = ",".join(str(p) for p in ports)
     return [["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"],
-            ["-p", "tcp", "-m", "multiport", "--dports", ps, "-m", "set", "!", "--match-set", backend.SET_ALLOW, "src",
+            ["-p", "tcp", "-m", "multiport", "--dports", ps, "-m", "set", "!", "--match-set", allow_set or backend.SET_ALLOW, "src",
              "-j", ACT]]
 
 
 def remove_rules(runner):
     r = runner.run
-    if runner.apply:
-        while runner.probe("iptables", "-C", "INPUT", "-j", CHAIN).returncode == 0:
-            r("iptables", "-D", "INPUT", "-j", CHAIN)
-    else:
-        r("iptables", "-D", "INPUT", "-j", CHAIN)
-    for c in (CHAIN, ACT):
-        r("iptables", "-F", c)
-        r("iptables", "-X", c)
+    for ipt in ("iptables", "ip6tables"):
+        if runner.apply:
+            while runner.probe(ipt, "-C", "INPUT", "-j", CHAIN).returncode == 0:
+                r(ipt, "-D", "INPUT", "-j", CHAIN)
+        else:
+            r(ipt, "-D", "INPUT", "-j", CHAIN)
+        for c in (CHAIN, ACT):
+            r(ipt, "-F", c)
+            r(ipt, "-X", c)
 
 
 def apply(runner, cfg):
@@ -83,13 +84,15 @@ def apply(runner, cfg):
     if not ports:
         remove_rules(runner)
         return
-    for c in (CHAIN, ACT):
-        runner.run("iptables", "-N", c)
-        runner.run("iptables", "-F", c)
-    runner.run("iptables", "-A", ACT, "-m", "limit", "--limit", "30/min", "--limit-burst", "10",
-               "-j", "LOG", "--log-prefix", PREFIX)
-    runner.run("iptables", "-A", ACT, "-j", "DROP")
-    for rule in rules(ports):
-        runner.run("iptables", "-A", CHAIN, *rule)
-    if runner.probe("iptables", "-C", "INPUT", "-j", CHAIN).returncode != 0:
-        runner.run("iptables", "-I", "INPUT", "2", "-j", CHAIN)
+    # IPv4 and IPv6 twins: the v6 chain uses the v6 allow set (LAN fe80::/10 + fc00::/7, whitelist, SSH peers)
+    for ipt, allow in (("iptables", backend.SET_ALLOW), ("ip6tables", backend.SETS6[backend.SET_ALLOW])):
+        for c in (CHAIN, ACT):
+            runner.run(ipt, "-N", c)
+            runner.run(ipt, "-F", c)
+        runner.run(ipt, "-A", ACT, "-m", "limit", "--limit", "30/min", "--limit-burst", "10",
+                   "-j", "LOG", "--log-prefix", PREFIX)
+        runner.run(ipt, "-A", ACT, "-j", "DROP")
+        for rule in rules(ports, allow):
+            runner.run(ipt, "-A", CHAIN, *rule)
+        if runner.probe(ipt, "-C", "INPUT", "-j", CHAIN).returncode != 0:
+            runner.run(ipt, "-I", "INPUT", "2", "-j", CHAIN)

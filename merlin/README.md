@@ -53,6 +53,24 @@ The SSH address you are connected from right now is whitelisted first. Whitelist
 Checked every minute. The first run saves the baseline; then every new listening port or port forward sends a
 Telegram alert (a new SSH port like 53282 on an ASUS router is a known backdoor sign). Ports in PORTS_PUBLIC
 (default 80,443) and UDP only alert. Menu items 22 and 23.
+Checked twice a minute; `cerberus ports audit` shows which program owns each port and flags programs running
+from writable folders (/tmp, /jffs, /opt), deleted program files and the known ASUS backdoor port 53282.
+
+## UDP and IPv6 strict ports
+    cerberus strict udp add 1194 | udp remove 1194 | udp auto on   (auto = new UDP port forwards are locked too)
+Every strict port is also dropped for Internet IPv6 traffic. Keep your WireGuard port out of the UDP list.
+
+## LAN admin lock: router SSH and web UI only from your own devices
+    cerberus strict lan on              trusts the device you are connected from, then locks SSH + web UI ports to trusted devices
+    cerberus strict lan trust <mac|ip|hostname> | untrust X | ports 56777,8443 | list | off
+DNS, AiMesh and everything else keep working for every device. `strict lan on` arms the 5-minute guard:
+check the web UI from your PC, then `cerberus confirm`. Blocked attempts send a Telegram alert. Menu 24.
+
+## UPnP guard
+    cerberus upnp mode approved         only approved devices may open port forwards (others: blocked + alert)
+    cerberus upnp approve <mac|ip|hostname> | remove X | status | mode off | mode all
+`all` (default) still blocks UPnP for IoT devices. In approved/off mode, forwards that unapproved devices
+already opened are removed within a minute. Menu 25.
 
 ## Country blocks (Skynet style)
     cerberus geo add cn ru ir      inbound AND outbound (GEO_OUT=0 in the config file for inbound only)
